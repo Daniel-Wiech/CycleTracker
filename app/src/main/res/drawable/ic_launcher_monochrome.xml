@@ -5,7 +5,7 @@
     android:viewportWidth="108"
     android:viewportHeight="108">
 
-    <!-- Monochromatyczna wersja (Material You): kropla z kalendarzem w środku i pierścień cyklu -->
+    <!-- Monochromatyczna wersja (Material You): kalendarz w pierścieniu cyklu -->
     <!-- Otwarty pierścień cyklu z przerwą na punkt prognozy -->
     <path
         android:fillColor="#00000000"
@@ -19,59 +19,51 @@
         android:fillColor="#FFFFFF"
         android:pathData="M34.60,29.85 A2.6,2.6 0 1,1 34.59,29.85 Z" />
 
-    <!-- Kontur kropli -->
+    <!-- Kontur kalendarza w centrum -->
     <path
         android:fillColor="#00000000"
-        android:pathData="M54,29.5 C54,29.5 71.5,47.5 71.5,59.0 C71.5,68.66 63.66,76.5 54,76.5 C44.34,76.5 36.5,68.66 36.5,59.0 C36.5,47.5 54,29.5 54,29.5 Z"
+        android:pathData="M43.5,40.0 H64.5 A5.5,5.5 0 0,1 70,45.5 V64.5 A5.5,5.5 0 0,1 64.5,70.0 H43.5 A5.5,5.5 0 0,1 38,64.5 V45.5 A5.5,5.5 0 0,1 43.5,40.0 Z"
         android:strokeWidth="2.8"
-        android:strokeColor="#FFFFFF"
-        android:strokeLineJoin="round" />
-
-    <!-- Kontur kalendarza w środku kropli -->
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M47.7,51.5 H60.3 A3.2,3.2 0 0,1 63.5,54.7 V65.3 A3.2,3.2 0 0,1 60.3,68.5 H47.7 A3.2,3.2 0 0,1 44.5,65.3 V54.7 A3.2,3.2 0 0,1 47.7,51.5 Z"
-        android:strokeWidth="2.0"
         android:strokeColor="#FFFFFF"
         android:strokeLineJoin="round" />
 
     <!-- Linia nagłówka kalendarza -->
     <path
         android:fillColor="#00000000"
-        android:pathData="M44.5,56.5 L63.5,56.5"
-        android:strokeWidth="1.8"
+        android:pathData="M38,49.5 L70,49.5"
+        android:strokeWidth="2.4"
         android:strokeColor="#FFFFFF" />
 
-    <!-- Uchwyty u góry kalendarza -->
+    <!-- Dwa uchwyty u góry kalendarza -->
     <path
         android:fillColor="#00000000"
-        android:pathData="M49.5,49.0 L49.5,52.8"
-        android:strokeWidth="2.0"
+        android:pathData="M46.5,36.2 L46.5,42.5"
+        android:strokeWidth="3.0"
         android:strokeColor="#FFFFFF"
         android:strokeLineCap="round" />
     <path
         android:fillColor="#00000000"
-        android:pathData="M58.5,49.0 L58.5,52.8"
-        android:strokeWidth="2.0"
+        android:pathData="M61.5,36.2 L61.5,42.5"
+        android:strokeWidth="3.0"
         android:strokeColor="#FFFFFF"
         android:strokeLineCap="round" />
 
     <!-- Dni wewnątrz kalendarza -->
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M48.8,58.9 H54.2 A1.3,1.3 0 0,1 54.2,61.5 H48.8 A1.3,1.3 0 0,1 48.8,58.9 Z" />
+        android:pathData="M45.5,53.6 H54.0 A2.2,2.2 0 0,1 54.0,58.0 H45.5 A2.2,2.2 0 0,1 45.5,53.6 Z" />
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M59.0,58.9 A1.3,1.3 0 1,1 58.99,58.9 Z" />
+        android:pathData="M62.5,53.7 A2.1,2.1 0 1,1 62.49,53.7 Z" />
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M49.0,63.5 A1.3,1.3 0 1,1 48.99,63.5 Z" />
+        android:pathData="M45.5,61.5 A2.1,2.1 0 1,1 45.49,61.5 Z" />
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M54.0,63.5 A1.3,1.3 0 1,1 53.99,63.5 Z" />
+        android:pathData="M54.0,61.5 A2.1,2.1 0 1,1 53.99,61.5 Z" />
     <path
         android:fillColor="#00000000"
-        android:pathData="M59.0,63.5 A1.3,1.3 0 1,1 58.99,63.5 Z"
-        android:strokeWidth="1.2"
+        android:pathData="M62.5,61.3 A2.3,2.3 0 1,1 62.49,61.3 Z"
+        android:strokeWidth="1.6"
         android:strokeColor="#FFFFFF" />
 </vector>
