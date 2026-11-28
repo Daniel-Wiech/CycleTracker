@@ -2,5 +2,6 @@
 <resources>
     <array name="health_permissions">
         <item>android.permission.health.READ_BASAL_BODY_TEMPERATURE</item>
+        <item>android.permission.health.READ_BODY_TEMPERATURE</item>
     </array>
 </resources>

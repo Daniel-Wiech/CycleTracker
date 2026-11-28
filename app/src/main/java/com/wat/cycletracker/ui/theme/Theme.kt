@@ -5,16 +5,37 @@ import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.platform.LocalContext
 
 private val DarkColorScheme = darkColorScheme(
-    primary = Purple80,
-    secondary = PurpleGrey80,
-    tertiary = Pink80
+    primary = RoseDarkPrimary,
+    onPrimary = RoseDarkOnPrimary,
+    primaryContainer = RoseDarkPrimaryContainer,
+    onPrimaryContainer = RoseDarkOnPrimaryContainer,
+    secondary = RoseDarkSecondary,
+    onSecondary = RoseDarkOnSecondary,
+    secondaryContainer = RoseDarkSecondaryContainer,
+    onSecondaryContainer = RoseDarkOnSecondaryContainer,
+    tertiary = RoseDarkTertiary,
+    onTertiary = RoseDarkOnTertiary,
+    tertiaryContainer = RoseDarkTertiaryContainer,
+    onTertiaryContainer = RoseDarkOnTertiaryContainer,
+    background = RoseDarkBackground,
+    onBackground = RoseDarkOnBackground,
+    surface = RoseDarkSurface,
+    onSurface = RoseDarkOnSurface,
+    surfaceVariant = RoseDarkSurfaceVariant,
+    onSurfaceVariant = RoseDarkOnSurfaceVariant,
+    surfaceContainerLowest = RoseDarkSurfaceContainerLowest,
+    surfaceContainerLow = RoseDarkSurfaceContainerLow,
+    surfaceContainer = RoseDarkSurfaceContainer,
+    surfaceContainerHigh = RoseDarkSurfaceContainerHigh,
+    surfaceContainerHighest = RoseDarkSurfaceContainerHighest,
+    outline = RoseDarkOutline,
+    outlineVariant = RoseDarkOutlineVariant
 )
 
 private val LightColorScheme = lightColorScheme(
@@ -41,9 +62,9 @@ fun CycleTrackerTheme(
     content: @Composable () -> Unit
 ) {
     val colorScheme = when {
-        dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
+        !darkTheme && dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
             val context = LocalContext.current
-            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+            dynamicLightColorScheme(context)
         }
 
         darkTheme -> DarkColorScheme

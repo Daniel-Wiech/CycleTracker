@@ -7,32 +7,41 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.PermissionController
-import androidx.health.connect.client.permission.HealthPermission
-import androidx.health.connect.client.records.BasalBodyTemperatureRecord
-import androidx.health.connect.client.request.ReadRecordsRequest
-import androidx.health.connect.client.time.TimeRangeFilter
 import com.wat.cycletracker.data.DatabaseProvider
+import com.wat.cycletracker.data.HealthConnectSyncManager
 import com.wat.cycletracker.data.PeriodEntry
 import com.wat.cycletracker.data.TemperatureEntry
 import com.wat.cycletracker.data.TestDataImporter
 import com.wat.cycletracker.ml.CyclePredictionRepository
 import com.wat.cycletracker.ml.CyclePredictionResult
-import com.wat.cycletracker.ml.ModelPrediction
+import com.wat.cycletracker.ui.prediction.PredictionScreen
 import com.wat.cycletracker.ui.theme.CycleTrackerTheme
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -43,8 +52,9 @@ import java.time.LocalTime
 import java.time.YearMonth
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
-import java.time.temporal.ChronoUnit
 import java.util.Locale
+import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 private val polish = Locale.forLanguageTag("pl-PL")
 private val dateFormat = DateTimeFormatter.ofPattern("dd.MM.yyyy")
@@ -66,16 +76,14 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             CycleTrackerTheme {
-                Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
-                    CycleTrackerScreen(modifier = Modifier.padding(innerPadding))
-                }
+                CycleTrackerApp()
             }
         }
     }
 }
 
 @Composable
-fun CycleTrackerScreen(modifier: Modifier = Modifier) {
+fun CycleTrackerApp() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val database = remember(context) { DatabaseProvider.getDatabase(context) }
@@ -83,51 +91,53 @@ fun CycleTrackerScreen(modifier: Modifier = Modifier) {
     val temperatureDao = remember(database) { database.temperatureDao() }
     val repository = remember(context) { CyclePredictionRepository(context) }
 
+    var showPredictionScreen by rememberSaveable { mutableStateOf(false) }
+    var predictionRefreshTick by remember { mutableIntStateOf(0) }
+
     var periods by remember { mutableStateOf<List<PeriodEntry>>(emptyList()) }
     var temperatures by remember { mutableStateOf<List<TemperatureEntry>>(emptyList()) }
     var dataLoaded by remember { mutableStateOf(false) }
+    var loadError by remember { mutableStateOf<String?>(null) }
+
     var prediction by remember { mutableStateOf<CyclePredictionResult?>(null) }
     var predictionLoading by remember { mutableStateOf(false) }
     var predictionError by remember { mutableStateOf<String?>(null) }
-    var importMessage by remember { mutableStateOf("") }
-    var importing by remember { mutableStateOf(false) }
 
-    // Początkowo pokazujemy po 4 najnowsze wpisy.
-    var visiblePeriodCount by remember { mutableIntStateOf(4) }
-    var visibleTemperatureCount by remember { mutableIntStateOf(4) }
+    val healthAvailable = remember(context) { HealthConnectSyncManager.isAvailable(context) }
+    var healthText by remember {
+        mutableStateOf(
+            if (healthAvailable) "Synchronizacja z Health Connect..."
+            else "Health Connect jest niedostępny."
+        )
+    }
+    var healthSyncing by remember { mutableStateOf(false) }
+    var startupHealthSyncDone by rememberSaveable { mutableStateOf(false) }
 
-    var month by remember { mutableStateOf(YearMonth.now()) }
-    var periodStart by remember { mutableStateOf<LocalDate?>(null) }
-    var periodEnd by remember { mutableStateOf<LocalDate?>(null) }
-    var periodNotes by remember { mutableStateOf("") }
-    var periodMessage by remember { mutableStateOf("") }
+    suspend fun runHealthSync() {
+        healthSyncing = true
+        try {
+            val result = HealthConnectSyncManager.syncTemperatures(context, temperatureDao)
+            healthText = result.statusMessage
+            if (result.newlyImported > 0) {
+                temperatures = temperatureDao.getAll()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            healthText = "Błąd Health Connect: ${e.localizedMessage}"
+        } finally {
+            healthSyncing = false
+        }
+    }
 
-    var temperatureInput by remember { mutableStateOf("") }
-    var temperatureDate by remember { mutableStateOf(LocalDate.now()) }
-    var temperatureTime by remember {
-        mutableStateOf(LocalTime.now().withSecond(0).withNano(0))
-    }
-    var temperatureMessage by remember { mutableStateOf("") }
-    var healthText by remember { mutableStateOf("Nie pobrano jeszcze temperatury.") }
-
-    val healthAvailable = remember(context) {
-        HealthConnectClient.getSdkStatus(context) == HealthConnectClient.SDK_AVAILABLE
-    }
-    val healthClient = remember(context, healthAvailable) {
-        if (healthAvailable) HealthConnectClient.getOrCreate(context) else null
-    }
-    val permissions = remember {
-        setOf(HealthPermission.getReadPermission(BasalBodyTemperatureRecord::class))
-    }
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = PermissionController.createRequestPermissionResultContract()
     ) { granted ->
-        if (granted.containsAll(permissions)) {
-            scope.launch {
-                val client = healthClient
-                healthText = if (client == null) "Health Connect jest niedostępny."
-                else readTemperatureFromHealthConnect(client)
-            }
+        val hasAnyTempPermission =
+            HealthConnectSyncManager.bodyTemperaturePermission in granted ||
+                HealthConnectSyncManager.basalTemperaturePermission in granted
+        if (hasAnyTempPermission) {
+            scope.launch { runHealthSync() }
         } else {
             healthText = "Odmówiono dostępu do Health Connect."
         }
@@ -140,15 +150,33 @@ fun CycleTrackerScreen(modifier: Modifier = Modifier) {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            periodMessage = "Błąd wczytywania danych: ${e.localizedMessage}"
+            loadError = "Błąd wczytywania danych: ${e.localizedMessage}"
         } finally {
             dataLoaded = true
         }
     }
 
-    // Nowe dane w Room = nowe obliczenie prognozy.
+    // Automatyczne pobieranie danych z Health Connect przy uruchomieniu aplikacji.
+    LaunchedEffect(dataLoaded, healthAvailable) {
+        if (!dataLoaded || startupHealthSyncDone) return@LaunchedEffect
+        startupHealthSyncDone = true
+
+        if (!healthAvailable) {
+            healthText = "Health Connect jest niedostępny."
+            return@LaunchedEffect
+        }
+
+        if (HealthConnectSyncManager.hasAnyTemperaturePermission(context)) {
+            runHealthSync()
+        } else {
+            healthText = "Oczekiwanie na uprawnienia Health Connect..."
+            permissionLauncher.launch(HealthConnectSyncManager.requiredPermissions)
+        }
+    }
+
+    // Nowe dane w Room lub ręczne odświeżenie = nowe obliczenie prognozy.
     // Anulowanie starszej korutyny nie jest pokazywane jako błąd.
-    LaunchedEffect(dataLoaded, periods, temperatures, repository) {
+    LaunchedEffect(dataLoaded, periods, temperatures, predictionRefreshTick, repository) {
         if (!dataLoaded) return@LaunchedEffect
         predictionLoading = true
         predictionError = null
@@ -163,11 +191,103 @@ fun CycleTrackerScreen(modifier: Modifier = Modifier) {
         }
     }
 
+    if (showPredictionScreen) {
+        PredictionScreen(
+            prediction = prediction,
+            loading = predictionLoading,
+            error = predictionError,
+            onBack = { showPredictionScreen = false },
+            onRefresh = { predictionRefreshTick++ }
+        )
+    } else {
+        Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
+            CycleTrackerScreen(
+                modifier = Modifier.padding(innerPadding),
+                periods = periods,
+                temperatures = temperatures,
+                dataLoaded = dataLoaded,
+                initialLoadError = loadError,
+                prediction = prediction,
+                predictionLoading = predictionLoading,
+                predictionError = predictionError,
+                healthAvailable = healthAvailable,
+                healthText = healthText,
+                healthSyncing = healthSyncing,
+                onSyncHealthConnect = {
+                    if (healthAvailable && !healthSyncing) {
+                        scope.launch {
+                            if (HealthConnectSyncManager.hasAnyTemperaturePermission(context)) {
+                                runHealthSync()
+                            } else {
+                                permissionLauncher.launch(HealthConnectSyncManager.requiredPermissions)
+                            }
+                        }
+                    }
+                },
+                onPeriodsChanged = { periods = it },
+                onTemperaturesChanged = { temperatures = it },
+                onOpenPredictionScreen = { showPredictionScreen = true }
+            )
+        }
+    }
+}
+
+@Composable
+fun CycleTrackerScreen(
+    modifier: Modifier = Modifier,
+    periods: List<PeriodEntry>,
+    temperatures: List<TemperatureEntry>,
+    dataLoaded: Boolean,
+    initialLoadError: String?,
+    prediction: CyclePredictionResult?,
+    predictionLoading: Boolean,
+    predictionError: String?,
+    healthAvailable: Boolean,
+    healthText: String,
+    healthSyncing: Boolean,
+    onSyncHealthConnect: () -> Unit,
+    onPeriodsChanged: (List<PeriodEntry>) -> Unit,
+    onTemperaturesChanged: (List<TemperatureEntry>) -> Unit,
+    onOpenPredictionScreen: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val database = remember(context) { DatabaseProvider.getDatabase(context) }
+    val periodDao = remember(database) { database.periodDao() }
+    val temperatureDao = remember(database) { database.temperatureDao() }
+
+    var importMessage by remember { mutableStateOf("") }
+    var importing by remember { mutableStateOf(false) }
+
+    // Sekcja predykcji domyślnie zwinięta do rozwinięcia.
+    var predictionExpanded by rememberSaveable { mutableStateOf(false) }
+
+    // Początkowo pokazujemy po 4 najnowsze wpisy.
+    var visiblePeriodCount by remember { mutableIntStateOf(4) }
+    var visibleTemperatureCount by remember { mutableIntStateOf(4) }
+
+    var month by remember { mutableStateOf(YearMonth.now()) }
+    var periodStart by remember { mutableStateOf<LocalDate?>(null) }
+    var periodEnd by remember { mutableStateOf<LocalDate?>(null) }
+    var periodNotes by remember { mutableStateOf("") }
+    var periodMessage by remember(initialLoadError) { mutableStateOf(initialLoadError.orEmpty()) }
+
+    var temperatureInput by remember { mutableStateOf("") }
+    var temperatureDate by remember { mutableStateOf(LocalDate.now()) }
+    var temperatureTime by remember {
+        mutableStateOf(LocalTime.now().withSecond(0).withNano(0))
+    }
+    var temperatureMessage by remember { mutableStateOf("") }
+
     Column(
         modifier = modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Text("CycleTracker", style = MaterialTheme.typography.headlineMedium)
+        Text(
+            "CycleTracker",
+            style = MaterialTheme.typography.headlineMedium,
+            color = MaterialTheme.colorScheme.primary
+        )
         Spacer(Modifier.height(20.dp))
 
         Card(modifier = Modifier.fillMaxWidth()) {
@@ -186,8 +306,8 @@ fun CycleTrackerScreen(modifier: Modifier = Modifier) {
                             importMessage = ""
                             try {
                                 val result = TestDataImporter.import(context)
-                                periods = periodDao.getAll()
-                                temperatures = temperatureDao.getAll()
+                                onPeriodsChanged(periodDao.getAll())
+                                onTemperaturesChanged(temperatureDao.getAll())
                                 importMessage = "Dodano ${result.periodsAdded} miesiączek i " +
                                         "${result.temperaturesAdded} pomiarów BBT."
                             } catch (e: CancellationException) {
@@ -210,11 +330,21 @@ fun CycleTrackerScreen(modifier: Modifier = Modifier) {
             }
         }
 
+        Spacer(Modifier.height(20.dp))
+        CollapsiblePredictionCard(
+            expanded = predictionExpanded,
+            onToggleExpanded = { predictionExpanded = !predictionExpanded },
+            prediction = prediction,
+            loading = predictionLoading,
+            error = predictionError,
+            onOpenPredictionScreen = onOpenPredictionScreen
+        )
         Spacer(Modifier.height(24.dp))
-        Text("Predykcja miesiączki – ML", style = MaterialTheme.typography.titleLarge)
-        Spacer(Modifier.height(12.dp))
-        PredictionComparisonCard(prediction, predictionLoading, predictionError)
-        Spacer(Modifier.height(24.dp))
+
+        val predictedPeriodRanges = remember(prediction) {
+            buildPredictedPeriodRanges(prediction)
+        }
+        val firstPredictedRange = predictedPeriodRanges.firstOrNull()
 
         Text("Kalendarz menstruacyjny", style = MaterialTheme.typography.titleLarge)
         Spacer(Modifier.height(12.dp))
@@ -236,6 +366,7 @@ fun CycleTrackerScreen(modifier: Modifier = Modifier) {
                 MenstrualCalendar(
                     displayedMonth = month,
                     periods = periods,
+                    predictedRanges = predictedPeriodRanges,
                     selectedStart = periodStart,
                     selectedEnd = periodEnd,
                     onDayClick = { clicked ->
@@ -247,6 +378,30 @@ fun CycleTrackerScreen(modifier: Modifier = Modifier) {
                         periodMessage = ""
                     }
                 )
+                if (firstPredictedRange != null) {
+                    val predictedMonth = YearMonth.from(firstPredictedRange.start)
+                    Spacer(Modifier.height(8.dp))
+                    HorizontalDivider()
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Prognoza: ${firstPredictedRange.start.format(dateFormat)} – ${firstPredictedRange.endInclusive.format(dateFormat)}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (month != predictedMonth) {
+                            TextButton(onClick = { month = predictedMonth }) {
+                                Text("Pokaż")
+                            }
+                        }
+                    }
+                }
             }
         }
         Spacer(Modifier.height(12.dp))
@@ -287,7 +442,7 @@ fun CycleTrackerScreen(modifier: Modifier = Modifier) {
                                     notes = periodNotes.trim()
                                 )
                             )
-                            periods = periodDao.getAll()
+                            onPeriodsChanged(periodDao.getAll())
                             periodStart = null
                             periodEnd = null
                             periodNotes = ""
@@ -327,7 +482,7 @@ fun CycleTrackerScreen(modifier: Modifier = Modifier) {
                         scope.launch {
                             try {
                                 periodDao.delete(entry)
-                                periods = periodDao.getAll()
+                                onPeriodsChanged(periodDao.getAll())
                                 periodMessage = "Usunięto miesiączkę."
                             } catch (e: CancellationException) {
                                 throw e
@@ -420,7 +575,7 @@ fun CycleTrackerScreen(modifier: Modifier = Modifier) {
                                     source = "MANUAL"
                                 )
                             )
-                            temperatures = temperatureDao.getAll()
+                            onTemperaturesChanged(temperatureDao.getAll())
                             temperatureInput = ""
                             temperatureMessage = "Zapisano BBT. Prognoza zostanie odświeżona."
                         } catch (e: CancellationException) {
@@ -482,26 +637,19 @@ fun CycleTrackerScreen(modifier: Modifier = Modifier) {
         Text(healthText)
         Spacer(Modifier.height(12.dp))
         Button(
-            enabled = healthAvailable,
+            enabled = healthAvailable && !healthSyncing,
             modifier = Modifier.fillMaxWidth(),
-            onClick = {
-                val client = healthClient
-                if (client != null) scope.launch {
-                    try {
-                        val granted = client.permissionController.getGrantedPermissions()
-                        if (granted.containsAll(permissions)) {
-                            healthText = readTemperatureFromHealthConnect(client)
-                        } else {
-                            permissionLauncher.launch(permissions)
-                        }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        healthText = "Błąd Health Connect: ${e.localizedMessage}"
-                    }
-                }
+            onClick = onSyncHealthConnect
+        ) {
+            if (healthSyncing) {
+                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(8.dp))
             }
-        ) { Text("Pobierz temperaturę z Health Connect") }
+            Text(
+                if (healthSyncing) "Pobieranie z Health Connect..."
+                else "Pobierz temperaturę z Health Connect"
+            )
+        }
         if (!healthAvailable) {
             Spacer(Modifier.height(8.dp))
             Text("Health Connect jest niedostępny.")
@@ -511,102 +659,161 @@ fun CycleTrackerScreen(modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun PredictionComparisonCard(
+private fun CollapsiblePredictionCard(
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
     prediction: CyclePredictionResult?,
     loading: Boolean,
-    error: String?
+    error: String?,
+    onOpenPredictionScreen: () -> Unit
 ) {
     Card(modifier = Modifier.fillMaxWidth()) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            when {
-                loading -> {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
-                        Spacer(Modifier.width(12.dp))
-                        Text("Trenowanie modeli...")
-                    }
-                }
-                error != null -> Text(error)
-                prediction == null -> Text("Wczytywanie danych...")
-                prediction.predictedPeriodDate == null -> {
-                    Text("Prognoza niedostępna", style = MaterialTheme.typography.titleMedium)
-                    Text(prediction.message)
-                }
-                else -> {
-                    Text("Szacowana następna miesiączka", style = MaterialTheme.typography.titleMedium)
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onToggleExpanded)
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        prediction.predictedPeriodDate.format(dateFormat),
-                        style = MaterialTheme.typography.headlineMedium,
-                        color = MaterialTheme.colorScheme.primary
+                        "Predykcja miesiączki – ML",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
                     )
-                    prediction.predictedCycleLength?.let {
-                        Text("Przewidywana długość cyklu: ${number(it)} dni")
+                    val subtitle = when {
+                        expanded -> "Zwiń sekcję predykcji"
+                        loading -> "Obliczanie prognozy..."
+                        else -> "Sekcja ukryta — dotknij, aby rozwinąć"
                     }
                     Text(
-                        prediction.bestModelName?.let { "Najlepszy model według MAE: $it" }
-                            ?: "Za mało danych, aby porównać modele."
+                        subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                }
+                Icon(
+                    imageVector = if (expanded) Icons.Filled.KeyboardArrowUp
+                    else Icons.Filled.KeyboardArrowDown,
+                    contentDescription = if (expanded) "Zwiń" else "Rozwiń"
+                )
+            }
+
+            AnimatedVisibility(visible = expanded) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
                     HorizontalDivider()
-                    Text("Porównanie 3 modeli", style = MaterialTheme.typography.titleMedium)
-                    prediction.modelPredictions.forEach { model ->
-                        ModelResultCard(model, model.modelName == prediction.bestModelName)
+                    when {
+                        loading -> {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(20.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(Modifier.width(12.dp))
+                                Text("Trenowanie modeli...")
+                            }
+                        }
+                        error != null -> Text(error)
+                        prediction == null -> Text("Wczytywanie danych...")
+                        prediction.predictedPeriodDate == null -> {
+                            Text(
+                                "Prognoza niedostępna",
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            Text(
+                                prediction.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        else -> {
+                            Text(
+                                "Szacowana następna miesiączka",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                prediction.predictedPeriodDate.format(dateFormat),
+                                style = MaterialTheme.typography.headlineSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            prediction.predictedCycleLength?.let {
+                                Text(
+                                    "Przewidywana długość cyklu: ${number(it)} dni",
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                            }
+                            prediction.bestModelName?.let {
+                                Text(
+                                    "Najlepszy model (MAE): $it",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
                     }
-                    HorizontalDivider()
-                    Text("Przykłady treningowe: ${prediction.trainingCycles}")
-                    Text("Cykle walidacyjne: ${prediction.validationCycles}")
-                    prediction.baselineMae?.let {
-                        Text("MAE średniej historycznej: ${number(it)} dni")
+
+                    Button(
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = onOpenPredictionScreen
+                    ) {
+                        Text("Otwórz widok predykcji, statystyk i wykresów")
+                        Spacer(Modifier.width(8.dp))
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
                     }
-                    Text(prediction.message, style = MaterialTheme.typography.bodySmall)
+
+                    Text(
+                        "Prognoza eksperymentalna — nie służy do diagnostyki ani antykoncepcji.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
-            HorizontalDivider()
-            Text(
-                "Prognoza eksperymentalna — nie służy do diagnostyki ani antykoncepcji.",
-                style = MaterialTheme.typography.bodySmall
-            )
         }
     }
 }
 
-@Composable
-private fun ModelResultCard(model: ModelPrediction, isBest: Boolean) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(
-            containerColor = if (isBest) MaterialTheme.colorScheme.primaryContainer
-            else MaterialTheme.colorScheme.surfaceVariant
-        )
-    ) {
-        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            Text(
-                if (isBest) "${model.modelName} (najniższe MAE)" else model.modelName,
-                style = MaterialTheme.typography.titleSmall
-            )
-            Text("Prognoza: ${model.predictedPeriodDate.format(dateFormat)}")
-            Text("Długość cyklu: ${number(model.predictedCycleLength)} dni")
-            if (model.mae != null) {
-                Text("MAE: ${number(model.mae)} dni")
-                model.rmse?.let { Text("RMSE: ${number(it)} dni") }
-                Text("R²: ${model.r2?.let { number(it) } ?: "nieokreślone"}")
-            } else {
-                Text("Brak metryk walidacyjnych.")
-            }
-        }
+private fun buildPredictedPeriodRanges(
+    prediction: CyclePredictionResult?,
+    currentMonth: YearMonth = YearMonth.now()
+): List<ClosedRange<LocalDate>> {
+    val start = prediction?.predictedPeriodDate ?: return emptyList()
+    val durationDays = (prediction.cycleStatistics.averagePeriodDuration?.roundToInt() ?: 5)
+        .coerceIn(1, 10)
+    val ranges = mutableListOf(start..start.plusDays((durationDays - 1).toLong()))
+
+    // Jeżeli najbliższa prognozowana miesiączka przypada jeszcze w bieżącym miesiącu,
+    // dopisujemy też kolejną na następny miesiąc w oparciu o przewidywaną długość cyklu.
+    val cycleLength = prediction.predictedCycleLength?.roundToLong()?.coerceIn(15L, 60L)
+    if (cycleLength != null && YearMonth.from(start) == currentMonth) {
+        val nextStart = start.plusDays(cycleLength)
+        ranges.add(nextStart..nextStart.plusDays((durationDays - 1).toLong()))
     }
+    return ranges
 }
 
 @Composable
 fun MenstrualCalendar(
     displayedMonth: YearMonth,
     periods: List<PeriodEntry>,
+    predictedRanges: List<ClosedRange<LocalDate>> = emptyList(),
     selectedStart: LocalDate?,
     selectedEnd: LocalDate?,
     onDayClick: (LocalDate) -> Unit
 ) {
+    val predictedBorderColor = MaterialTheme.colorScheme.tertiary
     val dayLabels = listOf("Pn", "Wt", "Śr", "Cz", "Pt", "So", "Nd")
     Row(modifier = Modifier.fillMaxWidth()) {
         dayLabels.forEach { label ->
@@ -614,7 +821,8 @@ fun MenstrualCalendar(
                 label,
                 modifier = Modifier.weight(1f),
                 textAlign = TextAlign.Center,
-                style = MaterialTheme.typography.labelMedium
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary
             )
         }
     }
@@ -633,6 +841,9 @@ fun MenstrualCalendar(
                         val end = (entry.endDate ?: entry.startDate).asDate()
                         !date.isBefore(start) && !date.isAfter(end)
                     }
+                    val isPredicted = !isPeriod && predictedRanges.any { range ->
+                        date in range
+                    }
                     val selected = when {
                         selectedStart == null -> false
                         selectedEnd == null -> date == selectedStart
@@ -641,12 +852,44 @@ fun MenstrualCalendar(
                     val background = when {
                         selected -> MaterialTheme.colorScheme.primaryContainer
                         isPeriod -> MaterialTheme.colorScheme.tertiaryContainer
+                        isPredicted -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
                         else -> MaterialTheme.colorScheme.surface
+                    }
+                    val contentColor = when {
+                        selected -> MaterialTheme.colorScheme.onPrimaryContainer
+                        isPeriod -> MaterialTheme.colorScheme.onTertiaryContainer
+                        isPredicted -> MaterialTheme.colorScheme.onSecondaryContainer
+                        else -> MaterialTheme.colorScheme.onSurface
+                    }
+                    val dashedBorderModifier = if (isPredicted && !selected) {
+                        Modifier.drawWithContent {
+                            drawContent()
+                            val strokePx = 1.4.dp.toPx()
+                            val radiusPx = 8.dp.toPx()
+                            drawRoundRect(
+                                color = predictedBorderColor,
+                                cornerRadius = CornerRadius(radiusPx, radiusPx),
+                                style = Stroke(
+                                    width = strokePx,
+                                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f)
+                                )
+                            )
+                        }
+                    } else {
+                        Modifier
                     }
                     Surface(
                         onClick = { onDayClick(date) },
-                        modifier = Modifier.weight(1f).padding(2.dp).aspectRatio(1f),
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(2.dp)
+                            .aspectRatio(1f)
+                            .then(dashedBorderModifier),
                         color = background,
+                        contentColor = contentColor,
+                        border = if (selected) {
+                            BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
+                        } else null,
                         shape = RoundedCornerShape(8.dp)
                     ) {
                         Box(contentAlignment = Alignment.Center) { Text(day.toString()) }
@@ -658,7 +901,10 @@ fun MenstrualCalendar(
         }
     }
     Spacer(Modifier.height(12.dp))
-    Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
         Surface(
             modifier = Modifier.size(16.dp),
             color = MaterialTheme.colorScheme.tertiaryContainer,
@@ -666,31 +912,31 @@ fun MenstrualCalendar(
         ) {}
         Text("Miesiączka", style = MaterialTheme.typography.labelSmall)
         Surface(
+            modifier = Modifier
+                .size(16.dp)
+                .drawWithContent {
+                    drawContent()
+                    val strokePx = 1.2.dp.toPx()
+                    val radiusPx = 4.dp.toPx()
+                    drawRoundRect(
+                        color = predictedBorderColor,
+                        cornerRadius = CornerRadius(radiusPx, radiusPx),
+                        style = Stroke(
+                            width = strokePx,
+                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(5f, 4f), 0f)
+                        )
+                    )
+                },
+            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+            shape = RoundedCornerShape(4.dp)
+        ) {}
+        Text("Prognoza", style = MaterialTheme.typography.labelSmall)
+        Surface(
             modifier = Modifier.size(16.dp),
             color = MaterialTheme.colorScheme.primaryContainer,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
             shape = RoundedCornerShape(4.dp)
         ) {}
         Text("Zaznaczenie", style = MaterialTheme.typography.labelSmall)
-    }
-}
-
-suspend fun readTemperatureFromHealthConnect(client: HealthConnectClient): String {
-    return try {
-        val now = Instant.now()
-        val response = client.readRecords(
-            ReadRecordsRequest(
-                recordType = BasalBodyTemperatureRecord::class,
-                timeRangeFilter = TimeRangeFilter.between(
-                    now.minus(7, ChronoUnit.DAYS), now
-                )
-            )
-        )
-        val latest = response.records.maxByOrNull { it.time }
-        if (latest == null) "Brak pomiarów BBT z ostatnich 7 dni."
-        else "Ostatni pomiar BBT: ${number(latest.temperature.inCelsius)} °C"
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: Exception) {
-        "Błąd odczytu: ${e.localizedMessage}"
     }
 }
