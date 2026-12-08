@@ -66,9 +66,9 @@ data class AllModelsTuningResult(
  * Dobiera hiperparametry dla 3 modeli ML metodą Grid Search
  * z walidacją kroczącą (expanding-window / walk-forward CV).
  *
- * Ważne: w szeregach czasowych nie wolno losowo tasować cykli,
- * dlatego każdy krok CV uczy model WYŁĄCZNIE na przeszłości
- * (indeksy 0..split-1) i sprawdza błąd na kolejnym cyklu (indeks split).
+ * Gdy przekazano [GlobalModelsBundle], kalibracja odbywa się dokładnie w trybie
+ * fine-tuningu (start z modeli globalnych + adaptacja na historii użytkowniczki),
+ * dzięki czemu wybrane hiperparametry i wynik CV MAE odpowiadają docelowemu modelowi.
  */
 class HyperparameterTuner {
 
@@ -86,6 +86,7 @@ class HyperparameterTuner {
         private val LINEAR_LEARNING_RATES = listOf(0.005, 0.01, 0.03)
         private val LINEAR_REGULARIZATIONS = listOf(0.0001, 0.001, 0.01)
         private val LINEAR_EPOCHS = listOf(15, 30, 50)
+        private val LINEAR_FINE_TUNE_EPOCHS = listOf(5, 15, 30)
 
         private val FOREST_TREES = listOf(25, 50)
         private val FOREST_DEPTHS = listOf(2, 3, 4)
@@ -102,12 +103,13 @@ class HyperparameterTuner {
      * wyłącznie na przekazanym zbiorze treningowym.
      */
     fun tuneAllModels(
-        trainSamples: List<CycleTrainingSample>
+        trainSamples: List<CycleTrainingSample>,
+        globalModels: GlobalModelsBundle? = null
     ): AllModelsTuningResult {
         return AllModelsTuningResult(
-            linear = tuneLinearRegression(trainSamples),
-            forest = tuneRandomForest(trainSamples),
-            boosting = tuneGradientBoosting(trainSamples)
+            linear = tuneLinearRegression(trainSamples, globalModels),
+            forest = tuneRandomForest(trainSamples, globalModels),
+            boosting = tuneGradientBoosting(trainSamples, globalModels)
         )
     }
 
@@ -116,12 +118,20 @@ class HyperparameterTuner {
     // ------------------------------------------
 
     fun tuneLinearRegression(
-        trainSamples: List<CycleTrainingSample>
+        trainSamples: List<CycleTrainingSample>,
+        globalModels: GlobalModelsBundle? = null
     ): ModelTuningResult<LinearHyperparameters> {
+        val epochGrid = if (globalModels != null) LINEAR_FINE_TUNE_EPOCHS else LINEAR_EPOCHS
+        val defaultParams = if (globalModels != null) {
+            LinearHyperparameters(learningRate = 0.01, regularization = 0.001, epochs = 10)
+        } else {
+            LinearHyperparameters()
+        }
+
         val candidates = buildList {
             for (lr in LINEAR_LEARNING_RATES) {
                 for (reg in LINEAR_REGULARIZATIONS) {
-                    for (epochs in LINEAR_EPOCHS) {
+                    for (epochs in epochGrid) {
                         add(
                             LinearHyperparameters(
                                 learningRate = lr,
@@ -137,11 +147,12 @@ class HyperparameterTuner {
         return runGridSearch(
             samples = trainSamples,
             candidates = candidates,
-            defaultParams = LinearHyperparameters(),
+            defaultParams = defaultParams,
             fitAndPredict = { foldTrain, testFeatures, params ->
                 val model = OnlineLinearRegression(
                     learningRate = params.learningRate,
-                    regularization = params.regularization
+                    regularization = params.regularization,
+                    priorState = globalModels?.linearModel?.toLinearRegressionState()
                 )
                 model.trainOnSamples(
                     samples = foldTrain,
@@ -157,7 +168,8 @@ class HyperparameterTuner {
     // ------------------------------------------
 
     fun tuneRandomForest(
-        trainSamples: List<CycleTrainingSample>
+        trainSamples: List<CycleTrainingSample>,
+        globalModels: GlobalModelsBundle? = null
     ): ModelTuningResult<RandomForestHyperparameters> {
         val candidates = buildList {
             for (trees in FOREST_TREES) {
@@ -175,6 +187,10 @@ class HyperparameterTuner {
             }
         }
 
+        val globalRfPredictor: ((DoubleArray) -> Double)? = globalModels?.let { bundle ->
+            { features -> bundle.randomForestModel.predict(features) }
+        }
+
         return runGridSearch(
             samples = trainSamples,
             candidates = candidates,
@@ -183,7 +199,8 @@ class HyperparameterTuner {
                 val model = RandomForestPredictor(
                     numberOfTrees = params.numberOfTrees,
                     maxDepth = params.maxDepth,
-                    minSamplesLeaf = params.minSamplesLeaf
+                    minSamplesLeaf = params.minSamplesLeaf,
+                    globalPredictor = globalRfPredictor
                 )
                 model.train(foldTrain)
                 model.predict(testFeatures)
@@ -196,7 +213,8 @@ class HyperparameterTuner {
     // ------------------------------------------
 
     fun tuneGradientBoosting(
-        trainSamples: List<CycleTrainingSample>
+        trainSamples: List<CycleTrainingSample>,
+        globalModels: GlobalModelsBundle? = null
     ): ModelTuningResult<GradientBoostingHyperparameters> {
         val candidates = buildList {
             for (trees in BOOSTING_TREES) {
@@ -215,6 +233,10 @@ class HyperparameterTuner {
             }
         }
 
+        val globalGbPredictor: ((DoubleArray) -> Double)? = globalModels?.let { bundle ->
+            { features -> bundle.gradientBoostingModel.predict(features) }
+        }
+
         return runGridSearch(
             samples = trainSamples,
             candidates = candidates,
@@ -224,7 +246,8 @@ class HyperparameterTuner {
                     numberOfTrees = params.numberOfTrees,
                     learningRate = params.learningRate,
                     maxDepth = params.maxDepth,
-                    minSamplesLeaf = params.minSamplesLeaf
+                    minSamplesLeaf = params.minSamplesLeaf,
+                    basePredictor = globalGbPredictor
                 )
                 model.train(foldTrain)
                 model.predict(testFeatures)

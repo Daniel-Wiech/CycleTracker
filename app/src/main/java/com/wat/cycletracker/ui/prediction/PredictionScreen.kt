@@ -66,11 +66,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.wat.cycletracker.ml.BbtOvulationAssessment
 import com.wat.cycletracker.ml.CurrentFeaturesSummary
 import com.wat.cycletracker.ml.CyclePredictionResult
 import com.wat.cycletracker.ml.CycleStatistics
 import com.wat.cycletracker.ml.DailyBbtPoint
 import com.wat.cycletracker.ml.HistoricalCyclePoint
+import com.wat.cycletracker.ml.ModelAdaptationMode
 import com.wat.cycletracker.ml.ModelPrediction
 import com.wat.cycletracker.ml.ModelTrainer
 import com.wat.cycletracker.ml.ValidationCyclePoint
@@ -190,7 +192,6 @@ fun PredictionScreen(
                         stats = prediction.cycleStatistics,
                         trainingCycles = prediction.trainingCycles,
                         trainSplitCycles = prediction.trainSplitCycles,
-                        validationCycles = prediction.validationCycles,
                         testCycles = prediction.testCycles,
                         hasTestSplit = prediction.hasTestSplit
                     )
@@ -205,28 +206,26 @@ fun PredictionScreen(
                     ModelErrorComparisonCard(
                         modelPredictions = prediction.modelPredictions,
                         bestModelName = prediction.bestModelName,
-                        baselineMae = prediction.baselineMae,
-                        hasTestSplit = prediction.hasTestSplit
+                        baselineMae = prediction.baselineMae
                     )
 
                     ValidationComparisonCard(
                         validationPoints = prediction.validationPoints,
-                        bestModelName = prediction.bestModelName,
-                        hasTestSplit = prediction.hasTestSplit
+                        bestModelName = prediction.bestModelName
                     )
 
                     BbtChartCard(
                         bbtSeries = prediction.bbtSeries,
                         fromCurrentCycle = prediction.bbtFromCurrentCycle,
-                        currentFeatures = prediction.currentFeatures
+                        currentFeatures = prediction.currentFeatures,
+                        bbtOvulationAssessment = prediction.bbtOvulationAssessment
                     )
 
                     if (prediction.modelPredictions.isNotEmpty()) {
                         DetailedModelsSection(
                             modelPredictions = prediction.modelPredictions,
                             bestModelName = prediction.bestModelName,
-                            baselineMae = prediction.baselineMae,
-                            hasTestSplit = prediction.hasTestSplit
+                            baselineMae = prediction.baselineMae
                         )
                     }
 
@@ -404,9 +403,8 @@ private fun PredictionHeroCard(
 
                 if (prediction.validationMae != null) {
                     val baselineDelta = prediction.baselineMae?.let { it - prediction.validationMae }
-                    val metricLabel = if (prediction.hasTestSplit) "Błąd testowy (MAE)" else "Błąd walidacyjny (MAE)"
                     val maeText = buildString {
-                        append("$metricLabel: ±${fmt2(prediction.validationMae)} dni")
+                        append("Błąd testowy (MAE): ±${fmt2(prediction.validationMae)} dni")
                         if (baselineDelta != null) {
                             val verb = if (baselineDelta >= 0) "lepiej" else "gorzej"
                             append(" (${fmt2(abs(baselineDelta))} d $verb od śr. hist.)")
@@ -417,6 +415,23 @@ private fun PredictionHeroCard(
                         style = MaterialTheme.typography.bodySmall
                     )
                 }
+
+                val modeSummary = buildString {
+                    append("Tryb: ${prediction.adaptationMode.label}")
+                    if (prediction.adaptationMode == ModelAdaptationMode.FINE_TUNED) {
+                        val pct = (prediction.personalizationWeight * 100.0).roundToInt()
+                        append(" • ~$pct% lokalny")
+                    }
+                    if (prediction.globalDatasetSamples > 0) {
+                        append(" (baza ${prediction.globalDatasetSamples} cykli)")
+                    }
+                }
+                Text(
+                    modeSummary,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.9f)
+                )
 
                 Text(
                     prediction.message,
@@ -433,7 +448,6 @@ private fun CycleStatisticsSection(
     stats: CycleStatistics,
     trainingCycles: Int,
     trainSplitCycles: Int,
-    validationCycles: Int,
     testCycles: Int,
     hasTestSplit: Boolean
 ) {
@@ -500,16 +514,16 @@ private fun CycleStatisticsSection(
             )
             StatTile(
                 modifier = Modifier.weight(1f),
-                label = if (hasTestSplit) "Podział T / V / Test" else "Zbiór danych ML",
+                label = if (hasTestSplit) "Podział Train / Test" else "Zbiór danych ML",
                 value = if (hasTestSplit) {
-                    "$trainSplitCycles / $validationCycles / $testCycles"
+                    "$trainSplitCycles / $testCycles"
                 } else {
-                    "$trainingCycles / $validationCycles"
+                    "$trainingCycles / 0"
                 },
                 subtext = if (hasTestSplit) {
-                    "Łącznie $trainingCycles • ${stats.totalTemperatureCount} BBT"
+                    "80/20 + CV • ${stats.totalTemperatureCount} BBT"
                 } else {
-                    "Tren. / Walid. • ${stats.totalTemperatureCount} BBT"
+                    "Tren. / Test • ${stats.totalTemperatureCount} BBT"
                 }
             )
         }
@@ -854,8 +868,7 @@ private fun CycleHistoryForecastChart(
 private fun ModelErrorComparisonCard(
     modelPredictions: List<ModelPrediction>,
     bestModelName: String?,
-    baselineMae: Double?,
-    hasTestSplit: Boolean
+    baselineMae: Double?
 ) {
     val modelsWithMetrics = remember(modelPredictions) {
         modelPredictions.filter { it.mae != null }
@@ -868,17 +881,12 @@ private fun ModelErrorComparisonCard(
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    if (hasTestSplit) "Porównanie błędów na zbiorze testowym (MAE i RMSE)"
-                    else "Porównanie błędów modeli (MAE i RMSE)",
+                    "Porównanie błędów na zbiorze testowym (MAE i RMSE)",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    if (hasTestSplit) {
-                        "Ostateczna ocena po połączeniu train + val na nietkniętym zbiorze testowym (dni)"
-                    } else {
-                        "Im niższy słupek, tym trafniejsza prognoza na cyklach walidacyjnych (dni)"
-                    },
+                    "Ocena modeli skalibrowanych przez CV na niezależnym zbiorze testowym 20% (dni)",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -886,7 +894,7 @@ private fun ModelErrorComparisonCard(
 
             if (modelsWithMetrics.isEmpty()) {
                 Text(
-                    "Walidacja błędów wymaga co najmniej 8 cykli treningowych.",
+                    "Ocena na zbiorze testowym wymaga co najmniej 8 cykli treningowych.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -1077,8 +1085,7 @@ private enum class ValidationFilter(val label: String) {
 @Composable
 private fun ValidationComparisonCard(
     validationPoints: List<ValidationCyclePoint>,
-    bestModelName: String?,
-    hasTestSplit: Boolean
+    bestModelName: String?
 ) {
     var selectedFilter by remember { mutableStateOf(ValidationFilter.ALL) }
 
@@ -1089,17 +1096,12 @@ private fun ValidationComparisonCard(
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    if (hasTestSplit) "Test końcowy: rzeczywiste vs prognozowane"
-                    else "Walidacja: rzeczywiste vs prognozowane",
+                    "Zbiór testowy: rzeczywiste vs prognozowane",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    if (hasTestSplit) {
-                        "Porównanie przewidywań modeli (train + val) na niezależnym zbiorze testowym"
-                    } else {
-                        "Porównanie przewidywań z prawdziwą długością cykli na zbiorze walidacyjnym"
-                    },
+                    "Porównanie przewidywań modeli (trenowanych na 80% + CV) na niezależnym zbiorze testowym (20%)",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -1107,7 +1109,7 @@ private fun ValidationComparisonCard(
 
             if (validationPoints.isEmpty()) {
                 Text(
-                    "Brak punktów oceny. Do podziału chronologicznego potrzeba co najmniej 8 cykli treningowych (10 dla train/val/test).",
+                    "Brak punktów testowych. Do podziału chronologicznego 80/20 + CV potrzeba co najmniej 8 cykli treningowych.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -1163,8 +1165,7 @@ private fun ValidationComparisonCard(
                 }
 
                 Text(
-                    if (hasTestSplit) "Błędy na zbiorze testowym ($focusLabel):"
-                    else "Błędy na cyklach walidacyjnych ($focusLabel):",
+                    "Błędy na zbiorze testowym ($focusLabel):",
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.Medium
                 )
@@ -1354,7 +1355,8 @@ private fun ValidationLineChart(
 private fun BbtChartCard(
     bbtSeries: List<DailyBbtPoint>,
     fromCurrentCycle: Boolean,
-    currentFeatures: CurrentFeaturesSummary?
+    currentFeatures: CurrentFeaturesSummary?,
+    bbtOvulationAssessment: BbtOvulationAssessment?
 ) {
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(
@@ -1424,6 +1426,41 @@ private fun BbtChartCard(
                                 else -> MaterialTheme.colorScheme.onSurface
                             }
                         )
+                    }
+                }
+
+                if (bbtOvulationAssessment != null) {
+                    val probPct = (bbtOvulationAssessment.postOvulationProbability * 100.0).roundToInt()
+                    val phaseLabel = if (bbtOvulationAssessment.isPostOvulation) {
+                        "Prawdopodobna faza poowulacyjna ($probPct%)"
+                    } else {
+                        "Faza przedowulacyjna / brak wyraźnego skoku ($probPct%)"
+                    }
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                "Detektor fazy BBT (model globalny)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                phaseLabel,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                "Średnia faza lutealna w populacji: ~${fmt1(bbtOvulationAssessment.estimatedLutealPhaseDays)} dni (wskaźnik pomocniczy).",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
             }
@@ -1570,8 +1607,7 @@ private fun BbtLineChart(
 private fun DetailedModelsSection(
     modelPredictions: List<ModelPrediction>,
     bestModelName: String?,
-    baselineMae: Double?,
-    hasTestSplit: Boolean
+    baselineMae: Double?
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(
@@ -1625,7 +1661,7 @@ private fun DetailedModelsSection(
                                 shape = RoundedCornerShape(999.dp)
                             ) {
                                 Text(
-                                    if (hasTestSplit) "Wybrany (Val)" else "Najlepszy (MAE)",
+                                    "Wybrany (CV)",
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.SemiBold
@@ -1655,24 +1691,13 @@ private fun DetailedModelsSection(
                     )
 
                     if (model.mae != null) {
-                        if (hasTestSplit && model.selectionValMae != null) {
-                            Text(
-                                "Walidacja (wybór modelu): MAE ${fmt2(model.selectionValMae)} d",
-                                style = MaterialTheme.typography.labelSmall
-                            )
-                            Text(
-                                "Test końcowy (po train + val):",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            MetricMini(if (hasTestSplit) "Test MAE" else "MAE", "${fmt2(model.mae)} d")
-                            MetricMini(if (hasTestSplit) "Test RMSE" else "RMSE", model.rmse?.let { "${fmt2(it)} d" } ?: "—")
-                            MetricMini(if (hasTestSplit) "Test R²" else "R²", model.r2?.let { fmt2(it) } ?: "n/d")
+                            MetricMini("Test MAE", "${fmt2(model.mae)} d")
+                            MetricMini("Test RMSE", model.rmse?.let { "${fmt2(it)} d" } ?: "—")
+                            MetricMini("Test R²", model.r2?.let { fmt2(it) } ?: "n/d")
                         }
                         if (baselineMae != null) {
                             val diff = baselineMae - model.mae
@@ -1685,7 +1710,7 @@ private fun DetailedModelsSection(
                         }
                     } else {
                         Text(
-                            "Brak metryk walidacyjnych (wymagane min. 8 cykli treningowych).",
+                            "Brak metryk testowych (wymagane min. 8 cykli treningowych).",
                             style = MaterialTheme.typography.bodySmall
                         )
                     }
@@ -1700,7 +1725,7 @@ private fun DetailedModelsSection(
                             style = MaterialTheme.typography.labelSmall
                         )
                         val calibrationInfo = if (model.wasCalibrated && model.tuningCvMae != null) {
-                            "Kalibracja CV: ${model.testedCombinations} konf., ${model.cvFolds} kroków (CV MAE: ${fmt2(model.tuningCvMae)} d)"
+                            "Kalibracja i wybór (CV): ${model.testedCombinations} konf., ${model.cvFolds} kroków (CV MAE: ${fmt2(model.tuningCvMae)} d)"
                         } else {
                             "Użyto hiperparametrów domyślnych (za mało danych na CV)"
                         }
@@ -1846,9 +1871,8 @@ private fun PredictionScreenPreview() {
         baselineMae = 1.42,
         message = "Prognoza została obliczona.",
         bestModelName = ModelTrainer.FOREST,
-        trainSplitCycles = 7,
-        validationCycles = 2,
-        testCycles = 2,
+        trainSplitCycles = 8,
+        testCycles = 3,
         hasTestSplit = true,
         modelPredictions = listOf(
             ModelPrediction(
@@ -1858,11 +1882,10 @@ private fun PredictionScreenPreview() {
                 mae = 1.12,
                 rmse = 1.38,
                 r2 = 0.42,
-                selectionValMae = 1.08,
                 hyperparametersSummary = "lr=0,01, reg=0,001, epoki=30",
                 tuningCvMae = 1.04,
                 testedCombinations = 27,
-                cvFolds = 4,
+                cvFolds = 5,
                 wasCalibrated = true
             ),
             ModelPrediction(
@@ -1872,11 +1895,10 @@ private fun PredictionScreenPreview() {
                 mae = 0.85,
                 rmse = 1.05,
                 r2 = 0.67,
-                selectionValMae = 0.82,
                 hyperparametersSummary = "drzewa=50, głęb.=3, minLiść=2",
                 tuningCvMae = 0.89,
                 testedCombinations = 18,
-                cvFolds = 4,
+                cvFolds = 5,
                 wasCalibrated = true
             ),
             ModelPrediction(
@@ -1886,11 +1908,10 @@ private fun PredictionScreenPreview() {
                 mae = 0.96,
                 rmse = 1.18,
                 r2 = 0.58,
-                selectionValMae = 0.94,
                 hyperparametersSummary = "drzewa=50, lr=0,05, głęb.=2, minLiść=2",
                 tuningCvMae = 0.92,
                 testedCombinations = 27,
-                cvFolds = 4,
+                cvFolds = 5,
                 wasCalibrated = true
             )
         ),
@@ -1939,7 +1960,16 @@ private fun PredictionScreenPreview() {
             DailyBbtPoint(LocalDate.of(2026, 11, 23), 14, 36.73),
             DailyBbtPoint(LocalDate.of(2026, 11, 24), 15, 36.71)
         ),
-        bbtFromCurrentCycle = true
+        bbtFromCurrentCycle = true,
+        adaptationMode = ModelAdaptationMode.FINE_TUNED,
+        personalizationWeight = 11.0 / 17.0,
+        globalDatasetSamples = 1203,
+        bbtOvulationAssessment = BbtOvulationAssessment(
+            postOvulationProbability = 0.78,
+            isPostOvulation = true,
+            threshold = 0.4,
+            estimatedLutealPhaseDays = 13.14
+        )
     )
 
     CycleTrackerTheme(darkTheme = true) {

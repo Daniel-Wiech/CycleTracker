@@ -12,7 +12,8 @@ class OnlineLinearRegression(
     private val featureCount: Int =
         CycleFeatureExtractor.FEATURE_COUNT,
     private val learningRate: Double = 0.01,
-    private val regularization: Double = 0.0001
+    private val regularization: Double = 0.0001,
+    private val priorState: LinearRegressionState? = null
 ) {
 
     private val weights = DoubleArray(featureCount)
@@ -37,6 +38,10 @@ class OnlineLinearRegression(
                     regularization >= 0.0
         ) {
             "Nieprawidłowa regularyzacja."
+        }
+
+        if (priorState != null) {
+            restoreState(priorState)
         }
     }
 
@@ -114,8 +119,11 @@ class OnlineLinearRegression(
             val gradient =
                 clippedError * features[i]
 
+            // Regularyzacja L2-SP: przy fine-tuningu zakotwicza wagi wokół modelu globalnego
+            // zamiast ściągać je do zera (zapobiega katastrofalnemu zapominaniu przy małych danych).
+            val priorWeight = priorState?.weights?.get(i) ?: 0.0
             val regularizationTerm =
-                regularization * weights[i]
+                regularization * (weights[i] - priorWeight)
 
             weights[i] += learningRate * (
                     gradient - regularizationTerm
@@ -210,8 +218,12 @@ class OnlineLinearRegression(
 
     fun reset() {
 
-        weights.fill(0.0)
-        bias = 28.0
+        if (priorState != null) {
+            restoreState(priorState)
+        } else {
+            weights.fill(0.0)
+            bias = 28.0
+        }
     }
 
     // =====================================

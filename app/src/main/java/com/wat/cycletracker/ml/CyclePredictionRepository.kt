@@ -23,7 +23,6 @@ data class ModelPrediction(
     val mae: Double?,
     val rmse: Double?,
     val r2: Double?,
-    val selectionValMae: Double? = null,
     val hyperparametersSummary: String = "",
     val tuningCvMae: Double? = null,
     val testedCombinations: Int = 0,
@@ -73,7 +72,6 @@ data class CyclePredictionResult(
     val modelPredictions: List<ModelPrediction> = emptyList(),
     val bestModelName: String? = null,
     val trainSplitCycles: Int = 0,
-    val validationCycles: Int = 0,
     val testCycles: Int = 0,
     val hasTestSplit: Boolean = false,
     val historicalCycles: List<HistoricalCyclePoint> = emptyList(),
@@ -81,14 +79,22 @@ data class CyclePredictionResult(
     val cycleStatistics: CycleStatistics = CycleStatistics(),
     val currentFeatures: CurrentFeaturesSummary? = null,
     val bbtSeries: List<DailyBbtPoint> = emptyList(),
-    val bbtFromCurrentCycle: Boolean = false
+    val bbtFromCurrentCycle: Boolean = false,
+    val adaptationMode: ModelAdaptationMode = ModelAdaptationMode.LOCAL_ONLY,
+    val personalizationWeight: Double = 0.0,
+    val globalDatasetSamples: Int = 0,
+    val bbtOvulationAssessment: BbtOvulationAssessment? = null
 )
 
 class CyclePredictionRepository(context: Context) {
-    private val database = DatabaseProvider.getDatabase(context.applicationContext)
+    private val appContext = context.applicationContext
+    private val database = DatabaseProvider.getDatabase(appContext)
     private val periodDao = database.periodDao()
     private val temperatureDao = database.temperatureDao()
-    private val trainer = ModelTrainer()
+    private val globalModels: GlobalModelsBundle? by lazy {
+        GlobalModelsLoader.loadFromAssets(appContext)
+    }
+    private val trainer: ModelTrainer by lazy { ModelTrainer(globalModels) }
     private val extractor = CycleFeatureExtractor()
 
     private fun Long.toLocalDate(): LocalDate =
@@ -101,6 +107,7 @@ class CyclePredictionRepository(context: Context) {
             try {
                 val periods = periodDao.getAll()
                 val temperatures = temperatureDao.getAll()
+                val bundle = globalModels
 
                 val latestStart = periods
                     .map { it.startDate.toLocalDate() }
@@ -121,6 +128,39 @@ class CyclePredictionRepository(context: Context) {
                         historicalCycles = historicalCycles,
                         cycleStatistics = statistics,
                         bbtSeries = bbtSeries,
+                        bbtFromCurrentCycle = bbtFromCurrentCycle,
+                        globalDatasetSamples = bundle?.samplesTotal ?: 0
+                    )
+                }
+
+                val features = extractor.createCurrentFeatures(
+                    periods = periods,
+                    temperatures = temperatures,
+                    today = today
+                )
+
+                // Zimny start (1–3 miesiączki): mamy za mało cykli na wektor 3 poprzednich długości,
+                // ale z global_models.json możemy od razu podać prognozę z rozkładu populacyjnego.
+                if (features == null) {
+                    if (bundle != null) {
+                        return@withContext buildPopulationPriorResult(
+                            bundle = bundle,
+                            latestStart = latestStart,
+                            today = today,
+                            historicalCycles = historicalCycles,
+                            statistics = statistics,
+                            temperatures = temperatures,
+                            bbtSeries = bbtSeries,
+                            bbtFromCurrentCycle = bbtFromCurrentCycle
+                        )
+                    }
+
+                    return@withContext emptyResult(
+                        message = "Za mało danych do treningu ML. Potrzeba przynajmniej czterech początków miesiączek.",
+                        latestStart = latestStart,
+                        historicalCycles = historicalCycles,
+                        cycleStatistics = statistics,
+                        bbtSeries = bbtSeries,
                         bbtFromCurrentCycle = bbtFromCurrentCycle
                     )
                 }
@@ -138,24 +178,10 @@ class CyclePredictionRepository(context: Context) {
                         historicalCycles = historicalCycles,
                         cycleStatistics = statistics,
                         bbtSeries = bbtSeries,
-                        bbtFromCurrentCycle = bbtFromCurrentCycle
+                        bbtFromCurrentCycle = bbtFromCurrentCycle,
+                        globalDatasetSamples = bundle?.samplesTotal ?: 0
                     )
                 }
-
-                val features = extractor.createCurrentFeatures(
-                    periods = periods,
-                    temperatures = temperatures,
-                    today = today
-                ) ?: return@withContext emptyResult(
-                    message = "Nie można przygotować cech bieżącego cyklu.",
-                    latestStart = latestStart,
-                    trainingCycles = trained.trainingCycles,
-                    historicalCycles = historicalCycles,
-                    validationPoints = trained.validationPoints,
-                    cycleStatistics = statistics,
-                    bbtSeries = bbtSeries,
-                    bbtFromCurrentCycle = bbtFromCurrentCycle
-                )
 
                 val currentFeaturesSummary = buildCurrentFeaturesSummary(
                     features = features,
@@ -164,8 +190,13 @@ class CyclePredictionRepository(context: Context) {
                     today = today
                 )
 
+                val bbtAssessment = computeBbtOvulationAssessment(
+                    bundle = bundle,
+                    recentTemperature = currentFeaturesSummary.recentTemperature,
+                    temperatureDelta = currentFeaturesSummary.temperatureDelta
+                )
+
                 val metricsByName = trained.metrics.associateBy { it.modelName }
-                val valMetricsByName = trained.validationMetrics.associateBy { it.modelName }
                 val tuning = trained.tuningResult
                 val outputs = listOf(
                     ModelTrainer.LINEAR to linear.predict(features),
@@ -173,7 +204,6 @@ class CyclePredictionRepository(context: Context) {
                     ModelTrainer.BOOSTING to boosting.predict(features)
                 ).map { (name, length) ->
                     val metrics = metricsByName[name]
-                    val valMetrics = valMetricsByName[name]
                     val (paramsSummary, cvMae, testedCount, folds, calibrated) = when (name) {
                         ModelTrainer.LINEAR -> tuning?.linear?.let {
                             TuningMeta(
@@ -212,7 +242,6 @@ class CyclePredictionRepository(context: Context) {
                         mae = metrics?.mae,
                         rmse = metrics?.rmse,
                         r2 = metrics?.r2,
-                        selectionValMae = valMetrics?.mae,
                         hyperparametersSummary = paramsSummary,
                         tuningCvMae = cvMae,
                         testedCombinations = testedCount,
@@ -226,19 +255,17 @@ class CyclePredictionRepository(context: Context) {
                 } ?: outputs.first()
 
                 val message = when {
+                    trained.adaptationMode == ModelAdaptationMode.GLOBAL_PRETRAINED ->
+                        "Użyto gotowego modelu globalnego (${bundle?.samplesTotal ?: 0} cykli). Fine-tuning ruszy po dodaniu kolejnych miesiączek."
                     trained.bestModelName == null ->
-                        "Za mało danych do walidacji. Pokazano prognozę startową regresji."
+                        "Za mało danych do podziału train/test. Pokazano prognozę startową regresji."
                     chosen.predictedPeriodDate.isBefore(today) ->
                         "Szacowana data już minęła. Sprawdź kompletność historii."
+                    trained.adaptationMode == ModelAdaptationMode.FINE_TUNED -> {
+                        val pct = (trained.personalizationWeight * 100.0).roundToInt()
+                        "Model globalny dostrojony do Twoich danych (fine-tuning, udział lokalny ~$pct%)."
+                    }
                     else -> "Prognoza została obliczona."
-                }
-
-                // Na wykresie porównawczym pokazujemy ostateczny zbiór TEST (po train+val),
-                // a w trybie 80/20 (8-9 próbek) zbiór walidacyjny.
-                val evaluationPoints = if (trained.hasTestSplit) {
-                    trained.testPoints
-                } else {
-                    trained.validationPoints
                 }
 
                 CyclePredictionResult(
@@ -246,21 +273,24 @@ class CyclePredictionRepository(context: Context) {
                     predictedPeriodDate = chosen.predictedPeriodDate,
                     latestPeriodStart = latestStart,
                     trainingCycles = trained.trainingCycles,
-                    validationMae = if (trained.bestModelName == null) null else chosen.mae,
+                    validationMae = if (trained.hasTestSplit) chosen.mae else null,
                     baselineMae = trained.baselineMae,
                     message = message,
                     modelPredictions = outputs,
                     bestModelName = trained.bestModelName,
                     trainSplitCycles = trained.trainSplitCycles,
-                    validationCycles = trained.validationCycles,
                     testCycles = trained.testCycles,
                     hasTestSplit = trained.hasTestSplit,
                     historicalCycles = historicalCycles,
-                    validationPoints = evaluationPoints,
+                    validationPoints = trained.testPoints,
                     cycleStatistics = statistics,
                     currentFeatures = currentFeaturesSummary,
                     bbtSeries = bbtSeries,
-                    bbtFromCurrentCycle = bbtFromCurrentCycle
+                    bbtFromCurrentCycle = bbtFromCurrentCycle,
+                    adaptationMode = trained.adaptationMode,
+                    personalizationWeight = trained.personalizationWeight,
+                    globalDatasetSamples = bundle?.samplesTotal ?: 0,
+                    bbtOvulationAssessment = bbtAssessment
                 )
             } catch (e: CancellationException) {
                 // Anulowanie przez Compose jest prawidłowe; nie ukrywamy go jako błędu ML.
@@ -269,6 +299,94 @@ class CyclePredictionRepository(context: Context) {
                 emptyResult("Błąd predykcji: ${e.localizedMessage}")
             }
         }
+
+    private fun buildPopulationPriorResult(
+        bundle: GlobalModelsBundle,
+        latestStart: LocalDate,
+        today: LocalDate,
+        historicalCycles: List<HistoricalCyclePoint>,
+        statistics: CycleStatistics,
+        temperatures: List<TemperatureEntry>,
+        bbtSeries: List<DailyBbtPoint>,
+        bbtFromCurrentCycle: Boolean
+    ): CyclePredictionResult {
+        val priorMean = bundle.populationPriors.meanCycleLength
+        val priorStrength = 3.0
+        val completedCount = historicalCycles.size
+
+        val estimatedLength = if (completedCount == 0) {
+            priorMean
+        } else {
+            val userSum = historicalCycles.sumOf { it.cycleLengthDays.toDouble() }
+            (priorStrength * priorMean + userSum) / (priorStrength + completedCount)
+        }.coerceIn(15.0, 60.0)
+
+        val predictedDate = latestStart.plusDays(estimatedLength.roundToLong())
+        val personalizationWeight = completedCount / (completedCount + priorStrength)
+
+        // Nawet przy zimnym starcie możemy policzyć detektor BBT dla bieżącego cyklu.
+        val baselineEnd = minOf(latestStart.plusDays(6), today)
+        val recentStart = maxOf(latestStart, today.minusDays(2))
+        val dailyTemps = temperatures
+            .filter { it.temperatureCelsius.isFinite() && it.temperatureCelsius in 34.0..40.0 }
+            .groupBy { it.measuredAt.toLocalDate() }
+            .mapValues { (_, entries) -> entries.minBy { it.measuredAt }.temperatureCelsius }
+        val baselineValues = dailyTemps
+            .filterKeys { !it.isBefore(latestStart) && !it.isAfter(baselineEnd) }
+            .values
+        val recentValues = dailyTemps
+            .filterKeys { !it.isBefore(recentStart) && !it.isAfter(today) }
+            .values
+        val baselineAvg = if (baselineValues.size >= 2) baselineValues.average() else null
+        val recentAvg = if (recentValues.size >= 2) recentValues.average() else null
+        val delta = if (baselineAvg != null && recentAvg != null) recentAvg - baselineAvg else null
+
+        val bbtAssessment = computeBbtOvulationAssessment(
+            bundle = bundle,
+            recentTemperature = recentAvg,
+            temperatureDelta = delta
+        )
+
+        val message = if (completedCount == 0) {
+            "Prognoza startowa z modelu populacyjnego (${bundle.samplesTotal} cykli). Dodaj kolejne miesiączki, aby uruchomić pełne modele ML i fine-tuning."
+        } else {
+            "Prognoza populacyjna skorygowana o $completedCount ukończone cykle. Pełne 3 modele ML ruszą od 4. zapisanej miesiączki."
+        }
+
+        return CyclePredictionResult(
+            predictedCycleLength = estimatedLength,
+            predictedPeriodDate = predictedDate,
+            latestPeriodStart = latestStart,
+            trainingCycles = 0,
+            validationMae = null,
+            baselineMae = null,
+            message = message,
+            modelPredictions = emptyList(),
+            bestModelName = "Model populacyjny",
+            historicalCycles = historicalCycles,
+            cycleStatistics = statistics,
+            bbtSeries = bbtSeries,
+            bbtFromCurrentCycle = bbtFromCurrentCycle,
+            adaptationMode = ModelAdaptationMode.POPULATION_PRIOR,
+            personalizationWeight = personalizationWeight,
+            globalDatasetSamples = bundle.samplesTotal,
+            bbtOvulationAssessment = bbtAssessment
+        )
+    }
+
+    private fun computeBbtOvulationAssessment(
+        bundle: GlobalModelsBundle?,
+        recentTemperature: Double?,
+        temperatureDelta: Double?
+    ): BbtOvulationAssessment? {
+        val detector = bundle?.bbtDetector ?: return null
+        if (recentTemperature == null || temperatureDelta == null) return null
+        return detector.assess(
+            recentCentered = recentTemperature - 36.5,
+            deltaBbt = temperatureDelta,
+            meanLutealPhase = bundle.populationPriors.meanLutealPhase
+        )
+    }
 
     private fun buildHistoricalCycles(periods: List<PeriodEntry>): List<HistoricalCyclePoint> {
         val sortedByStart = periods
@@ -450,7 +568,8 @@ class CyclePredictionRepository(context: Context) {
         validationPoints: List<ValidationCyclePoint> = emptyList(),
         cycleStatistics: CycleStatistics = CycleStatistics(),
         bbtSeries: List<DailyBbtPoint> = emptyList(),
-        bbtFromCurrentCycle: Boolean = false
+        bbtFromCurrentCycle: Boolean = false,
+        globalDatasetSamples: Int = 0
     ): CyclePredictionResult = CyclePredictionResult(
         predictedCycleLength = null,
         predictedPeriodDate = null,
@@ -463,6 +582,7 @@ class CyclePredictionRepository(context: Context) {
         validationPoints = validationPoints,
         cycleStatistics = cycleStatistics,
         bbtSeries = bbtSeries,
-        bbtFromCurrentCycle = bbtFromCurrentCycle
+        bbtFromCurrentCycle = bbtFromCurrentCycle,
+        globalDatasetSamples = globalDatasetSamples
     )
 }

@@ -6,10 +6,9 @@ import java.time.LocalDate
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.pow
-import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
-// Wyniki oceny pojedynczego modelu na danym podzbiorze (val lub test)
+// Wyniki oceny pojedynczego modelu na niezależnym zbiorze testowym
 data class CycleModelMetrics(
     val modelName: String,
     val mae: Double,
@@ -17,7 +16,7 @@ data class CycleModelMetrics(
     val r2: Double?
 )
 
-// Porównanie rzeczywistej i przewidywanej długości dla pojedynczego cyklu (val lub test)
+// Porównanie rzeczywistej i przewidywanej długości dla pojedynczego cyklu testowego
 data class ValidationCyclePoint(
     val cycleStart: LocalDate,
     val actualCycleLength: Double,
@@ -27,11 +26,10 @@ data class ValidationCyclePoint(
     val baselinePredicted: Double
 )
 
-// Wyniki całego procesu: kalibracja -> walidacja (wybór modelu) -> train+val -> test końcowy -> model produkcyjny
+// Wyniki całego procesu: załadowanie modelu globalnego -> fine-tuning (train/test 80/20 + CV) -> model produkcyjny (100%)
 data class ModelTrainingResult(
     val model: OnlineLinearRegression?,
     val trainingCycles: Int,
-    val validationCycles: Int,
     val validationMae: Double?,
     val validationRmse: Double?,
     val baselineMae: Double?,
@@ -39,34 +37,39 @@ data class ModelTrainingResult(
     val randomForest: RandomForestPredictor? = null,
     val gradientBoosting: GradientBoostingPredictor? = null,
 
-    // Główne metryki raportowane w UI (ze zbioru TEST jeśli dostępny, w przeciwnym razie VAL)
+    // Metryki ze zbioru testowego (20% chronologiczny holdout)
     val metrics: List<CycleModelMetrics> = emptyList(),
+    // Najlepszy model wybrany wyłącznie na podstawie CV na zbiorze treningowym (lub globalny przy zimnym starcie)
     val bestModelName: String? = null,
 
-    // Szczegółowy podział train / val / test
+    // Podział train / test (80% / 20%)
     val trainSplitCycles: Int = 0,
     val testCycles: Int = 0,
-    val validationMetrics: List<CycleModelMetrics> = emptyList(),
-    val testMetrics: List<CycleModelMetrics> = emptyList(),
-    val validationPoints: List<ValidationCyclePoint> = emptyList(),
     val testPoints: List<ValidationCyclePoint> = emptyList(),
-    val tuningResult: AllModelsTuningResult? = null
+    val tuningResult: AllModelsTuningResult? = null,
+
+    // Informacja o trybie transfer learningu / fine-tuningu
+    val adaptationMode: ModelAdaptationMode = ModelAdaptationMode.LOCAL_ONLY,
+    val personalizationWeight: Double = 0.0
 ) {
     val hasTestSplit: Boolean
         get() = testCycles > 0
 }
 
-class ModelTrainer {
+class ModelTrainer(
+    private val globalModels: GlobalModelsBundle? = null
+) {
 
     private val extractor = CycleFeatureExtractor()
     private val tuner = HyperparameterTuner()
 
     companion object {
-        // Od 10 próbek (14 miesiączek) uruchamiamy pełny 3-częściowy podział train / val / test (60 / 20 / 20).
-        private const val MIN_TRAIN_VAL_TEST_CYCLES = 10
+        // Od 8 próbek (12 miesiączek) uruchamiamy chronologiczny podział train / test (80% / 20%)
+        // wraz z walidacją kroczącą (expanding-window CV) na zbiorze train.
+        private const val MIN_TEST_SPLIT_CYCLES = 8
 
-        // Dla 8-9 próbek (12-13 miesiączek) stosujemy podział 2-częściowy train / val (80 / 20).
-        private const val MIN_VALIDATION_ONLY_CYCLES = 8
+        // Siła modelu globalnego w adaptacji Empirical Bayes: alpha = n / (n + PRIOR_STRENGTH).
+        const val PRIOR_STRENGTH = 6.0
 
         const val LINEAR = "Regresja liniowa"
         const val FOREST = "Random Forest"
@@ -74,13 +77,13 @@ class ModelTrainer {
     }
 
     // ==========================================
-    // GŁÓWNY PIPELINE:
-    // 1. Przygotowanie próbek
-    // 2. Podział chronologiczny: train / val / test
-    // 3. Kalibracja hiperparametrów (tylko train)
-    // 4. Wybór najlepszego modelu (train -> val)
-    // 5. Ostateczne sprawdzenie (train + val -> test)
-    // 6. Modele końcowe (train + val + test = 100%)
+    // GŁÓWNY PIPELINE (GLOBALNY START + FINE-TUNING):
+    // 1. Przygotowanie próbek cykli
+    // 2. Jeśli < 2 próbki: zwracamy gotowe modele globalne (bez lokalnego fine-tuningu)
+    // 3. Jeśli >= 8 próbek: podział chronologiczny train (80%) / test (20%)
+    //    -> kalibracja fine-tuningu i wybór modelu przez CV (tylko na train)
+    //    -> ocena bezstronna na nietkniętym zbiorze test (20%)
+    // 4. Modele produkcyjne: załadowanie globalnych + fine-tuning na 100% danych użytkowniczki
     // ==========================================
 
     fun trainAllModels(
@@ -94,153 +97,146 @@ class ModelTrainer {
         val samples = prepareCycleSamples(periods, temperatures)
 
         if (samples.size < 2) {
+            val bundle = globalModels
+            if (bundle != null) {
+                // Zimny start z załadowanym modelem globalnym (brak jeszcze >= 2 lokalnych próbek do fine-tuningu)
+                return ModelTrainingResult(
+                    model = OnlineLinearRegression(
+                        priorState = bundle.linearModel.toLinearRegressionState()
+                    ),
+                    trainingCycles = samples.size,
+                    validationMae = null,
+                    validationRmse = null,
+                    baselineMae = null,
+                    randomForest = RandomForestPredictor(
+                        globalPredictor = { bundle.randomForestModel.predict(it) },
+                        priorStrength = PRIOR_STRENGTH
+                    ),
+                    gradientBoosting = GradientBoostingPredictor(
+                        basePredictor = { bundle.gradientBoostingModel.predict(it) },
+                        priorStrength = PRIOR_STRENGTH
+                    ),
+                    bestModelName = bundle.bestGlobalModelName,
+                    adaptationMode = ModelAdaptationMode.GLOBAL_PRETRAINED,
+                    personalizationWeight = 0.0
+                )
+            }
+
             return ModelTrainingResult(
                 model = null,
                 trainingCycles = samples.size,
-                validationCycles = 0,
                 validationMae = null,
                 validationRmse = null,
-                baselineMae = null
+                baselineMae = null,
+                adaptationMode = ModelAdaptationMode.LOCAL_ONLY,
+                personalizationWeight = 0.0
             )
         }
 
-        val validationMetrics = mutableListOf<CycleModelMetrics>()
         val testMetrics = mutableListOf<CycleModelMetrics>()
-        val validationPoints = mutableListOf<ValidationCyclePoint>()
         val testPoints = mutableListOf<ValidationCyclePoint>()
 
         var trainSplitCycles = samples.size
-        var validationCycles = 0
         var testCycles = 0
         var baselineMae: Double? = null
-        var bestModelName: String? = null
+        var bestModelName: String?
         val tuningResult: AllModelsTuningResult
 
-        when {
-            // ==================================
-            // WARIANT A: PEŁNY PODZIAŁ TRAIN / VAL / TEST (60% / 20% / 20%)
-            // ==================================
-            samples.size >= MIN_TRAIN_VAL_TEST_CYCLES -> {
-                // KROK 2: Podział chronologiczny bez tasowania
-                testCycles = maxOf(2, (samples.size * 0.20).roundToInt())
-                validationCycles = maxOf(2, (samples.size * 0.20).roundToInt())
-                trainSplitCycles = samples.size - validationCycles - testCycles
+        if (samples.size >= MIN_TEST_SPLIT_CYCLES) {
+            // --------------------------------------
+            // KROK 2: PODZIAŁ CHRONOLOGICZNY TRAIN (80%) / TEST (20%)
+            // --------------------------------------
+            testCycles = ceil(samples.size * 0.20).toInt()
+            trainSplitCycles = samples.size - testCycles
 
-                val trainSamples = samples.subList(0, trainSplitCycles)
-                val validationSamples = samples.subList(
-                    trainSplitCycles,
-                    trainSplitCycles + validationCycles
-                )
-                val testSamples = samples.subList(
-                    trainSplitCycles + validationCycles,
-                    samples.size
-                )
+            val trainSamples = samples.take(trainSplitCycles)
+            val testSamples = samples.drop(trainSplitCycles)
 
-                // KROK 3: Kalibracja hiperparametrów WYŁĄCZNIE na trainSamples
-                tuningResult = tuner.tuneAllModels(trainSamples)
+            // --------------------------------------
+            // KROK 3: KALIBRACJA FINE-TUNINGU I WYBÓR MODELU PRZEZ CV (TYLKO NA TRAIN)
+            // --------------------------------------
+            tuningResult = tuner.tuneAllModels(trainSamples, globalModels)
 
-                // KROK 4: Trening na trainSamples i wybór najlepszego modelu na validationSamples
-                val valLinear = trainLinearModel(trainSamples, tuningResult.linear.bestParams)
-                val valForest = trainForestModel(trainSamples, tuningResult.forest.bestParams)
-                val valBoosting = trainBoostingModel(trainSamples, tuningResult.boosting.bestParams)
+            // Wybieramy zwycięski model na podstawie błędu CV (bez podglądania zbioru TEST!).
+            bestModelName = selectBestModelFromCv(tuningResult)
 
-                val valEval = evaluateThreeModels(
-                    evaluationSamples = validationSamples,
-                    linear = valLinear,
-                    forest = valForest,
-                    boosting = valBoosting
-                )
-                validationMetrics.addAll(valEval.metrics)
-                validationPoints.addAll(valEval.points)
+            // --------------------------------------
+            // KROK 4: FINE-TUNING NA TRAIN I OCENA NA NIETKNIĘTYM ZBIORZE TEST
+            // --------------------------------------
+            val testLinear = trainLinearModel(trainSamples, tuningResult.linear.bestParams)
+            val testForest = trainForestModel(trainSamples, tuningResult.forest.bestParams)
+            val testBoosting = trainBoostingModel(trainSamples, tuningResult.boosting.bestParams)
 
-                // Zwycięzcę wybieramy wyłącznie na zbiorze WALIDACYJNYM (nie podglądamy TEST!).
-                bestModelName = validationMetrics.minByOrNull { it.mae }?.modelName
+            val testEval = evaluateThreeModels(
+                evaluationSamples = testSamples,
+                linear = testLinear,
+                forest = testForest,
+                boosting = testBoosting
+            )
+            testMetrics.addAll(testEval.metrics)
+            testPoints.addAll(testEval.points)
+            baselineMae = testEval.baselineMae
 
-                // KROK 5: Łączenie train + val i OSTATECZNE SPRAWDZENIE na zbiorze TEST
-                val trainPlusValSamples = trainSamples + validationSamples
-
-                val testLinear = trainLinearModel(trainPlusValSamples, tuningResult.linear.bestParams)
-                val testForest = trainForestModel(trainPlusValSamples, tuningResult.forest.bestParams)
-                val testBoosting = trainBoostingModel(trainPlusValSamples, tuningResult.boosting.bestParams)
-
-                val testEval = evaluateThreeModels(
-                    evaluationSamples = testSamples,
-                    linear = testLinear,
-                    forest = testForest,
-                    boosting = testBoosting
-                )
-                testMetrics.addAll(testEval.metrics)
-                testPoints.addAll(testEval.points)
-                baselineMae = testEval.baselineMae
+            if (bestModelName == null) {
+                bestModelName = globalModels?.bestGlobalModelName
+                    ?: testMetrics.minByOrNull { it.mae }?.modelName
             }
-
-            // ==================================
-            // WARIANT B: PODZIAŁ TRAIN / VAL (80% / 20%) DLA 8-9 PRÓBEK
-            // ==================================
-            samples.size >= MIN_VALIDATION_ONLY_CYCLES -> {
-                validationCycles = ceil(samples.size * 0.20).toInt()
-                trainSplitCycles = samples.size - validationCycles
-
-                val trainSamples = samples.take(trainSplitCycles)
-                val validationSamples = samples.drop(trainSplitCycles)
-
-                tuningResult = tuner.tuneAllModels(trainSamples)
-
-                val valLinear = trainLinearModel(trainSamples, tuningResult.linear.bestParams)
-                val valForest = trainForestModel(trainSamples, tuningResult.forest.bestParams)
-                val valBoosting = trainBoostingModel(trainSamples, tuningResult.boosting.bestParams)
-
-                val valEval = evaluateThreeModels(
-                    evaluationSamples = validationSamples,
-                    linear = valLinear,
-                    forest = valForest,
-                    boosting = valBoosting
-                )
-                validationMetrics.addAll(valEval.metrics)
-                validationPoints.addAll(valEval.points)
-                baselineMae = valEval.baselineMae
-                bestModelName = validationMetrics.minByOrNull { it.mae }?.modelName
-            }
-
-            // ==================================
-            // WARIANT C: ZA MAŁO DANYCH NA HOLDOUT (< 8 PRÓBEK)
-            // ==================================
-            else -> {
-                tuningResult = tuner.tuneAllModels(samples)
-            }
+        } else {
+            // Za mało danych na podział holdout (< 8 próbek) — kalibrujemy jeśli >= 5 próbek.
+            tuningResult = tuner.tuneAllModels(samples, globalModels)
+            bestModelName = selectBestModelFromCv(tuningResult)
+                ?: globalModels?.bestGlobalModelName
         }
 
         // --------------------------------------
-        // KROK 6: MODELE KOŃCOWE NA 100% DANYCH (train + val + test)
+        // KROK 5: MODELE PRODUKCYJNE (GLOBALNY START + FINE-TUNING NA 100% DANYCH)
         // --------------------------------------
-        // Te modele służą do przewidywania kolejnej, przyszłej miesiączki użytkowniczki.
         val finalLinear = trainLinearModel(samples, tuningResult.linear.bestParams)
         val finalForest = trainForestModel(samples, tuningResult.forest.bestParams)
         val finalBoosting = trainBoostingModel(samples, tuningResult.boosting.bestParams)
 
-        // Główne metryki: jeśli był zbiór TEST, raportujemy bezstronne metryki ze zbioru TEST.
-        val primaryMetrics = if (testMetrics.isNotEmpty()) testMetrics else validationMetrics
-        val linearPrimary = primaryMetrics.firstOrNull { it.modelName == LINEAR }
+        val linearTestMetrics = testMetrics.firstOrNull { it.modelName == LINEAR }
+        val adaptationMode = if (globalModels != null) {
+            ModelAdaptationMode.FINE_TUNED
+        } else {
+            ModelAdaptationMode.LOCAL_ONLY
+        }
+        val personalizationWeight = if (globalModels != null) {
+            samples.size / (samples.size + PRIOR_STRENGTH)
+        } else {
+            1.0
+        }
 
         return ModelTrainingResult(
             model = finalLinear,
             trainingCycles = samples.size,
-            validationCycles = validationCycles,
-            validationMae = linearPrimary?.mae,
-            validationRmse = linearPrimary?.rmse,
+            validationMae = linearTestMetrics?.mae,
+            validationRmse = linearTestMetrics?.rmse,
             baselineMae = baselineMae,
             randomForest = finalForest,
             gradientBoosting = finalBoosting,
-            metrics = primaryMetrics.sortedBy { it.mae },
+            metrics = testMetrics.sortedBy { it.mae },
             bestModelName = bestModelName,
             trainSplitCycles = trainSplitCycles,
             testCycles = testCycles,
-            validationMetrics = validationMetrics.sortedBy { it.mae },
-            testMetrics = testMetrics.sortedBy { it.mae },
-            validationPoints = validationPoints,
             testPoints = testPoints,
-            tuningResult = tuningResult
+            tuningResult = tuningResult,
+            adaptationMode = adaptationMode,
+            personalizationWeight = personalizationWeight
         )
+    }
+
+    // ==========================================
+    // WYBÓR NAJLEPSZEGO MODELU NA PODSTAWIE CV
+    // ==========================================
+
+    private fun selectBestModelFromCv(tuning: AllModelsTuningResult): String? {
+        val cvScores = listOfNotNull(
+            tuning.linear.bestCvMae?.let { LINEAR to it },
+            tuning.forest.bestCvMae?.let { FOREST to it },
+            tuning.boosting.bestCvMae?.let { BOOSTING to it }
+        )
+        return cvScores.minByOrNull { it.second }?.first
     }
 
     // ==========================================
@@ -315,7 +311,8 @@ class ModelTrainer {
     ): OnlineLinearRegression {
         val model = OnlineLinearRegression(
             learningRate = params.learningRate,
-            regularization = params.regularization
+            regularization = params.regularization,
+            priorState = globalModels?.linearModel?.toLinearRegressionState()
         )
         model.trainOnSamples(
             samples = samples,
@@ -328,10 +325,15 @@ class ModelTrainer {
         samples: List<CycleTrainingSample>,
         params: RandomForestHyperparameters
     ): RandomForestPredictor {
+        val globalRfPredictor: ((DoubleArray) -> Double)? = globalModels?.let { bundle ->
+            { features -> bundle.randomForestModel.predict(features) }
+        }
         val model = RandomForestPredictor(
             numberOfTrees = params.numberOfTrees,
             maxDepth = params.maxDepth,
-            minSamplesLeaf = params.minSamplesLeaf
+            minSamplesLeaf = params.minSamplesLeaf,
+            globalPredictor = globalRfPredictor,
+            priorStrength = PRIOR_STRENGTH
         )
         model.train(samples)
         return model
@@ -341,11 +343,16 @@ class ModelTrainer {
         samples: List<CycleTrainingSample>,
         params: GradientBoostingHyperparameters
     ): GradientBoostingPredictor {
+        val globalGbPredictor: ((DoubleArray) -> Double)? = globalModels?.let { bundle ->
+            { features -> bundle.gradientBoostingModel.predict(features) }
+        }
         val model = GradientBoostingPredictor(
             numberOfTrees = params.numberOfTrees,
             learningRate = params.learningRate,
             maxDepth = params.maxDepth,
-            minSamplesLeaf = params.minSamplesLeaf
+            minSamplesLeaf = params.minSamplesLeaf,
+            basePredictor = globalGbPredictor,
+            priorStrength = PRIOR_STRENGTH
         )
         model.train(samples)
         return model
@@ -386,7 +393,7 @@ class ModelTrainer {
         val sumSquaredErrors = errors.sumOf { it.pow(2) }
 
         val r2 = if (totalVariance > 0.0) {
-            1.0 - sumSquaredErrors / totalVariance
+            1.0 - (sumSquaredErrors / totalVariance)
         } else {
             null
         }

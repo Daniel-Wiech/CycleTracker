@@ -22,4 +22,7 @@ interface TemperatureDao {
 
     @Delete
     suspend fun delete(entry: TemperatureEntry)
+
+    @Query("DELETE FROM temperature_entries")
+    suspend fun deleteAll(): Int
 }

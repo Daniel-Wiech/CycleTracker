@@ -15,13 +15,14 @@ Wykorzystywane zbiory danych:
       - RandomForestClassifier (porównanie jakości)
       - Prosty próg heurystyczny Δ BBT
 
-Metodologia (bez wycieku danych):
-- GroupShuffleSplit po osobach (ClientID / person_id): train (70%) / val (15%) / test (15%).
-- Kalibracja hiperparametrów wyłącznie na train -> wybór na val.
-- Połączenie train + val -> ostateczna, bezstronna ocena na nietkniętym zbiorze test.
+Metodologia (bez wycieku danych, spójna z ModelTrainer.kt w Androidzie):
+- GroupShuffleSplit po osobach (ClientID / person_id): train (80%) / test (20%).
+- Kalibracja hiperparametrów przez GridSearchCV z GroupKFold(n_splits=5) wyłącznie na train.
+- Ostateczna, bezstronna ocena zwycięskich modeli na nietkniętym zbiorze test.
 - Trening końcowych modeli na 100% danych i zapis wag / drzew do JSON.
 
-Instalacja zależności i uruchomienie:
+Aktywacja środowiska venv, instalacja zależności i uruchomienie (Windows PowerShell):
+    .\.venv\Scripts\Activate.ps1
     pip install -r scripts/requirements.txt
     python scripts/train_global_models.py
 """
@@ -31,10 +32,11 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List
 
 import numpy as np
 import pandas as pd
+from sklearn.base import clone
 from sklearn.ensemble import (
     GradientBoostingRegressor,
     RandomForestClassifier,
@@ -51,38 +53,17 @@ from sklearn.metrics import (
     roc_auc_score,
     root_mean_squared_error,
 )
-from sklearn.model_selection import GroupShuffleSplit, ParameterGrid
+from sklearn.model_selection import (
+    GridSearchCV,
+    GroupKFold,
+    GroupShuffleSplit,
+    cross_val_predict,
+)
 
 
 # ============================================================================
-# 1. FUNKCJE POMOCNICZE: GROUP SPLIT, METRYKI I EKSPORT DRZEW DO JSON
+# 1. FUNKCJE POMOCNICZE: METRYKI I EKSPORT DRZEW DO JSON
 # ============================================================================
-
-def group_train_val_test_split(
-    X: np.ndarray,
-    y: np.ndarray,
-    groups: np.ndarray,
-    val_size: float = 0.15,
-    test_size: float = 0.15,
-    seed: int = 42,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """
-    Podział 70% train / 15% val / 15% test z zachowaniem grup (ClientID / person_id).
-    Wszystkie cykle jednej kobiety trafiają w całości do jednego podzbioru.
-    """
-    gss_test = GroupShuffleSplit(n_splits=1, test_size=test_size, random_state=seed)
-    train_val_idx, test_idx = next(gss_test.split(X, y, groups=groups))
-
-    relative_val_size = val_size / (1.0 - test_size)
-    gss_val = GroupShuffleSplit(n_splits=1, test_size=relative_val_size, random_state=seed + 1)
-    rel_train_idx, rel_val_idx = next(
-        gss_val.split(X[train_val_idx], y[train_val_idx], groups=groups[train_val_idx])
-    )
-
-    train_idx = train_val_idx[rel_train_idx]
-    val_idx = train_val_idx[rel_val_idx]
-    return train_idx, val_idx, test_idx
-
 
 def regression_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> Dict[str, float]:
     """Oblicza MAE, RMSE i R² dla modeli regresyjnych."""
@@ -137,140 +118,107 @@ def export_sklearn_tree(tree_obj: Any, node_id: int = 0) -> Dict[str, Any]:
 def train_fedcycle_global_models(csv_path: Path, seed: int = 42) -> Dict[str, Any]:
     """
     Trenuje i porównuje 3 globalne modele długości cyklu (Ridge, Random Forest,
-    Gradient Boosting) z kalibracją hiperparametrów na train -> val oraz ostatecznym
-    sprawdzeniem po połączeniu train + val na zbiorze test.
+    Gradient Boosting) za pomocą GridSearchCV + GroupKFold(n_splits=5).
     """
-    df = pd.read_csv(csv_path)
-
+    # 1. Wczytanie i czyszczenie CSV (spacje automatycznie zamieniane na NaN)
+    df = pd.read_csv(csv_path, na_values=[" ", ""], skipinitialspace=True)
     df["ClientID"] = df["ClientID"].astype(str).str.strip()
-    for col in ["CycleNumber", "LengthofCycle", "LengthofLutealPhase", "LengthofMenses"]:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
 
-    valid_cycles = df.dropna(subset=["ClientID", "CycleNumber", "LengthofCycle"]).copy()
-    valid_cycles = valid_cycles[valid_cycles["LengthofCycle"].between(15, 60)]
-    valid_cycles = valid_cycles.sort_values(["ClientID", "CycleNumber"])
+    numeric_cols = ["CycleNumber", "LengthofCycle", "LengthofLutealPhase", "LengthofMenses"]
+    df[numeric_cols] = df[numeric_cols].apply(pd.to_numeric, errors="coerce")
 
-    # Budowa próbek: [len(t-3)/30, len(t-2)/30, len(t-1)/30] -> len(t)
-    # Skalowanie / 30.0 jest w 100% zgodne z CycleFeatureExtractor.kt w aplikacji Android.
-    features_list: List[List[float]] = []
-    targets_list: List[float] = []
-    groups_list: List[str] = []
+    valid_cycles = (
+        df.dropna(subset=["ClientID", "CycleNumber", "LengthofCycle"])
+        .query("15 <= LengthofCycle <= 60")
+        .sort_values(["ClientID", "CycleNumber"])
+        .copy()
+    )
 
-    for client_id, group in valid_cycles.groupby("ClientID", sort=False):
-        cycle_nums = group["CycleNumber"].to_numpy(dtype=int)
-        lengths = group["LengthofCycle"].to_numpy(dtype=float)
+    # 2. Budowa cech metodą przesunięcia kolumn (.shift) dla każdej kobiety:
+    #    [len(t-3)/30, len(t-2)/30, len(t-1)/30] -> len(t)
+    #    Skalowanie / 30.0 jest w 100% zgodne z CycleFeatureExtractor.kt w aplikacji Android.
+    by_woman = valid_cycles.groupby("ClientID", sort=False)
+    valid_cycles["prev_3"] = by_woman["LengthofCycle"].shift(3) / 30.0
+    valid_cycles["prev_2"] = by_woman["LengthofCycle"].shift(2) / 30.0
+    valid_cycles["prev_1"] = by_woman["LengthofCycle"].shift(1) / 30.0
 
-        for i in range(3, len(lengths)):
-            if (
-                cycle_nums[i] - cycle_nums[i - 1] == 1
-                and cycle_nums[i - 1] - cycle_nums[i - 2] == 1
-                and cycle_nums[i - 2] - cycle_nums[i - 3] == 1
-            ):
-                features_list.append([
-                    lengths[i - 3] / 30.0,
-                    lengths[i - 2] / 30.0,
-                    lengths[i - 1] / 30.0,
-                ])
-                targets_list.append(float(lengths[i]))
-                groups_list.append(str(client_id))
+    # Zostawiamy tylko wiersze, gdzie 3 poprzednie cykle szły ściśle po kolei co 1
+    is_consecutive = (
+        (by_woman["CycleNumber"].diff(1) == 1)
+        & (by_woman["CycleNumber"].diff(2) == 2)
+        & (by_woman["CycleNumber"].diff(3) == 3)
+    )
+    samples = valid_cycles[is_consecutive]
 
-    X = np.asarray(features_list, dtype=float)
-    y = np.asarray(targets_list, dtype=float)
-    groups = np.asarray(groups_list)
+    X = samples[["prev_3", "prev_2", "prev_1"]].to_numpy(dtype=float)
+    y = samples["LengthofCycle"].to_numpy(dtype=float)
+    groups = samples["ClientID"].astype(str).to_numpy()
 
-    # Podział po kobietach (ClientID): 70% train / 15% val / 15% test
-    train_idx, val_idx, test_idx = group_train_val_test_split(X, y, groups, seed=seed)
-    train_val_idx = np.concatenate([train_idx, val_idx])
+    # 3. Jeden prosty podział po kobietach: 80% train / 20% test
+    splitter = GroupShuffleSplit(n_splits=1, test_size=0.20, random_state=seed)
+    train_idx, test_idx = next(splitter.split(X, y, groups=groups))
 
-    X_train, y_train = X[train_idx], y[train_idx]
-    X_val, y_val = X[val_idx], y[val_idx]
+    X_train, y_train, groups_train = X[train_idx], y[train_idx], groups[train_idx]
     X_test, y_test = X[test_idx], y[test_idx]
 
-    # Siatki hiperparametrów dla 3 modeli (spójne z architekturą w aplikacji Android)
+    # 4. Definicja modeli bazowych i siatek parametrów (bez funkcji lambda)
     model_specs = {
         "linear_ridge": (
-            lambda p: Ridge(alpha=p["alpha"]),
-            list(ParameterGrid({"alpha": [0.0001, 0.001, 0.01, 0.1, 1.0, 5.0, 10.0, 25.0, 50.0]})),
+            Ridge(),
+            {"alpha": [0.0001, 0.001, 0.01, 0.1, 1.0, 5.0, 10.0, 25.0, 50.0]},
         ),
         "random_forest": (
-            lambda p: RandomForestRegressor(
-                n_estimators=p["n_estimators"],
-                max_depth=p["max_depth"],
-                min_samples_leaf=p["min_samples_leaf"],
-                random_state=seed,
-                n_jobs=-1,
-            ),
-            list(
-                ParameterGrid(
-                    {
-                        "n_estimators": [30, 50],
-                        "max_depth": [2, 3, 4],
-                        "min_samples_leaf": [2, 5, 10],
-                    }
-                )
-            ),
+            RandomForestRegressor(random_state=seed),
+            {
+                "n_estimators": [30, 50],
+                "max_depth": [2, 3, 4],
+                "min_samples_leaf": [2, 5, 10],
+            },
         ),
         "gradient_boosting": (
-            lambda p: GradientBoostingRegressor(
-                n_estimators=p["n_estimators"],
-                learning_rate=p["learning_rate"],
-                max_depth=p["max_depth"],
-                min_samples_leaf=p["min_samples_leaf"],
-                random_state=seed,
-            ),
-            list(
-                ParameterGrid(
-                    {
-                        "n_estimators": [30, 50, 80],
-                        "learning_rate": [0.03, 0.05, 0.1],
-                        "max_depth": [1, 2, 3],
-                        "min_samples_leaf": [2, 5],
-                    }
-                )
-            ),
+            GradientBoostingRegressor(random_state=seed),
+            {
+                "n_estimators": [30, 50, 80],
+                "learning_rate": [0.03, 0.05, 0.1],
+                "max_depth": [1, 2, 3],
+                "min_samples_leaf": [2, 5],
+            },
         ),
     }
 
     results_by_model: Dict[str, Any] = {}
     final_fitted_models: Dict[str, Any] = {}
 
-    for model_key, (builder, grid) in model_specs.items():
-        # KROK A: Kalibracja hiperparametrów wyłącznie na train -> wybór na val
-        best_params = grid[0]
-        best_val_mae = float("inf")
-        best_val_metrics: Dict[str, float] = {}
+    for model_key, (base_model, param_grid) in model_specs.items():
+        # GridSearchCV sam dzieli X_train na 5 podgrup kobiet (GroupKFold) i sam doucza zwycięzcę
+        search = GridSearchCV(
+            estimator=base_model,
+            param_grid=param_grid,
+            scoring="neg_mean_absolute_error",
+            cv=GroupKFold(n_splits=5),
+        )
+        search.fit(X_train, y_train, groups=groups_train)
 
-        for params in grid:
-            candidate = builder(params)
-            candidate.fit(X_train, y_train)
-            val_metrics = regression_metrics(y_val, candidate.predict(X_val))
-            if val_metrics["mae"] < best_val_mae:
-                best_val_mae = val_metrics["mae"]
-                best_params = params
-                best_val_metrics = val_metrics
+        best_params = search.best_params_
+        best_cv_mae = float(-search.best_score_)
+        test_metrics = regression_metrics(y_test, search.predict(X_test))
 
-        # KROK B: Łączenie train + val i ostateczna ocena na nietkniętym zbiorze test
-        test_model = builder(best_params)
-        test_model.fit(X[train_val_idx], y[train_val_idx])
-        test_metrics = regression_metrics(y_test, test_model.predict(X_test))
-
-        # KROK C: Model końcowy na 100% danych
-        final_model = builder(best_params)
-        final_model.fit(X, y)
+        # Model końcowy na 100% danych do eksportu JSON
+        final_model = clone(base_model).set_params(**best_params).fit(X, y)
         final_fitted_models[model_key] = final_model
 
         results_by_model[model_key] = {
             "best_params": best_params,
-            "tested_combinations": len(grid),
-            "validation_metrics": best_val_metrics,
+            "tested_combinations": len(search.cv_results_["params"]),
+            "validation_metrics": {"mae": best_cv_mae},
             "test_metrics": test_metrics,
         }
 
-    # Zwycięzcę wybieramy wyłącznie na podstawie zbioru WALIDACYJNEGO (nie TEST!)
-    best_model_key = min(
-        results_by_model.keys(),
-        key=lambda k: results_by_model[k]["validation_metrics"]["mae"],
-    )
+    # Zwycięzcę wybieramy wyłącznie na podstawie błędu MAE z walidacji krzyżowej (nie TEST!)
+    def get_validation_mae(name: str) -> float:
+        return float(results_by_model[name]["validation_metrics"]["mae"])
+
+    best_model_key = min(results_by_model, key=get_validation_mae)
 
     # Model referencyjny (średnia z 3 poprzednich cykli) na zbiorze test
     baseline_test_pred = np.mean(X_test * 30.0, axis=1)
@@ -304,8 +252,8 @@ def train_fedcycle_global_models(csv_path: Path, seed: int = 42) -> Dict[str, An
         "unique_clients_used": int(len(np.unique(groups))),
         "split_samples": {
             "train": int(len(train_idx)),
-            "val": int(len(val_idx)),
             "test": int(len(test_idx)),
+            "cv_folds": 5,
         },
         "best_model_by_val_mae": best_model_key,
         "baseline_test_metrics": baseline_test_metrics,
@@ -349,22 +297,23 @@ def train_bbt_ovulation_detector(csv_path: Path, seed: int = 42) -> Dict[str, An
     zgodne z CycleFeatureExtractor.kt (recent_centered, delta_bbt) i porównuje
     LogisticRegression, RandomForestClassifier oraz prosty próg Δ BBT.
     """
-    df = pd.read_csv(csv_path)
+    df = pd.read_csv(csv_path, na_values=[" ", ""], skipinitialspace=True)
     df["subject_id"] = df["subject_id"].astype(str).str.strip()
     df["person_id"] = df["subject_id"].str.split("_").str[0]
     df["ts"] = pd.to_datetime(df["measurement_timestamp"], errors="coerce")
     df["ovulation_date"] = pd.to_datetime(df["ovulation_timestamp"], errors="coerce").dt.normalize()
     df["temperature_celsius"] = pd.to_numeric(df["temperature_celsius"], errors="coerce")
 
-    df = df.dropna(subset=["subject_id", "ts", "ovulation_date", "temperature_celsius"])
-    df = df[df["temperature_celsius"].between(34.0, 40.0)]
+    df = (
+        df.dropna(subset=["subject_id", "ts", "ovulation_date", "temperature_celsius"])
+        .query("34.0 <= temperature_celsius <= 40.0")
+    )
 
-    # Poranne okno BBT (05:00-08:00), najwcześniejszy pomiar danego dnia
+    # Poranne okno BBT (05:00-08:00) -> najwcześniejszy pomiar każdego dnia
     morning = df[df["ts"].dt.hour.between(5, 8)].sort_values("ts").copy()
     morning["date"] = morning["ts"].dt.normalize()
     daily = (
-        morning.groupby(["subject_id", "person_id", "ovulation_date", "date"], as_index=False)
-        .first()[["subject_id", "person_id", "ovulation_date", "date", "temperature_celsius"]]
+        morning.drop_duplicates(subset=["subject_id", "ovulation_date", "date"], keep="first")
         .sort_values(["subject_id", "date"])
     )
 
@@ -375,7 +324,6 @@ def train_bbt_ovulation_detector(csv_path: Path, seed: int = 42) -> Dict[str, An
     for (_, person_id, ovulation_date), cycle_df in daily.groupby(
         ["subject_id", "person_id", "ovulation_date"], sort=False
     ):
-        cycle_df = cycle_df.sort_values("date")
         dates = cycle_df["date"].to_list()
         temps = cycle_df["temperature_celsius"].to_numpy(dtype=float)
 
@@ -409,75 +357,72 @@ def train_bbt_ovulation_detector(csv_path: Path, seed: int = 42) -> Dict[str, An
     y = np.asarray(labels_list, dtype=int)
     groups = np.asarray(groups_list)
 
-    # Podział po osobach (person_id): 70% train / 15% val / 15% test
-    train_idx, val_idx, test_idx = group_train_val_test_split(X, y, groups, seed=seed)
-    train_val_idx = np.concatenate([train_idx, val_idx])
+    # Jeden prosty podział po osobach: 80% train / 20% test
+    splitter = GroupShuffleSplit(n_splits=1, test_size=0.20, random_state=seed)
+    train_idx, test_idx = next(splitter.split(X, y, groups=groups))
 
-    X_train, y_train = X[train_idx], y[train_idx]
-    X_val, y_val = X[val_idx], y[val_idx]
+    X_train, y_train, groups_train = X[train_idx], y[train_idx], groups[train_idx]
     X_test, y_test = X[test_idx], y[test_idx]
 
-    # 1) Kalibracja LogisticRegression (C + próg prawdopodobieństwa) na train -> val
-    c_grid = [0.05, 0.1, 0.5, 1.0, 5.0, 10.0]
-    thr_grid = [0.40, 0.45, 0.50, 0.55, 0.60]
+    cv_kfold = GroupKFold(n_splits=5)
 
-    best_c = 1.0
+    # 1) Kalibracja LogisticRegression przez GridSearchCV + dobór progu na predykcjach CV
+    log_search = GridSearchCV(
+        estimator=LogisticRegression(max_iter=1000, random_state=seed),
+        param_grid={"C": [0.05, 0.1, 0.5, 1.0, 5.0, 10.0]},
+        scoring="f1",
+        cv=cv_kfold,
+    )
+    log_search.fit(X_train, y_train, groups=groups_train)
+    best_c = float(log_search.best_params_["C"])
+
+    cv_probs = cross_val_predict(
+        log_search.best_estimator_,
+        X_train,
+        y_train,
+        groups=groups_train,
+        cv=cv_kfold,
+        method="predict_proba",
+    )[:, 1]
+
     best_thr = 0.50
     best_log_val_f1 = -1.0
     best_log_val_metrics: Dict[str, float] = {}
+    for thr in [0.40, 0.45, 0.50, 0.55, 0.60]:
+        metrics = classification_metrics(y_train, cv_probs, threshold=thr)
+        if metrics["f1"] > best_log_val_f1:
+            best_log_val_f1 = metrics["f1"]
+            best_thr = thr
+            best_log_val_metrics = metrics
 
-    for c_val in c_grid:
-        clf = LogisticRegression(C=c_val, max_iter=1000, random_state=seed)
-        clf.fit(X_train, y_train)
-        probs = clf.predict_proba(X_val)[:, 1]
-        for thr in thr_grid:
-            metrics = classification_metrics(y_val, probs, threshold=thr)
-            if metrics["f1"] > best_log_val_f1:
-                best_log_val_f1 = metrics["f1"]
-                best_c = c_val
-                best_thr = thr
-                best_log_val_metrics = metrics
-
-    # Ostateczny test LogisticRegression po train + val
-    log_test_clf = LogisticRegression(C=best_c, max_iter=1000, random_state=seed)
-    log_test_clf.fit(X[train_val_idx], y[train_val_idx])
     log_test_metrics = classification_metrics(
-        y_test, log_test_clf.predict_proba(X_test)[:, 1], threshold=best_thr
+        y_test, log_search.predict_proba(X_test)[:, 1], threshold=best_thr
     )
+    log_final_clf = LogisticRegression(C=best_c, max_iter=1000, random_state=seed).fit(X, y)
 
-    # Model końcowy LogisticRegression na 100% danych
-    log_final_clf = LogisticRegression(C=best_c, max_iter=1000, random_state=seed)
-    log_final_clf.fit(X, y)
-
-    # 2) Porównawczo RandomForestClassifier (kalibracja na train -> val, test na test)
-    rf_grid = list(
-        ParameterGrid({"n_estimators": [30, 50], "max_depth": [2, 3, 4], "min_samples_leaf": [2, 5]})
+    # 2) Porównawczo RandomForestClassifier przez GridSearchCV
+    rf_search = GridSearchCV(
+        estimator=RandomForestClassifier(random_state=seed),
+        param_grid={
+            "n_estimators": [30, 50],
+            "max_depth": [2, 3, 4],
+            "min_samples_leaf": [2, 5],
+        },
+        scoring="f1",
+        cv=cv_kfold,
     )
-    best_rf_params = rf_grid[0]
-    best_rf_val_f1 = -1.0
-    best_rf_val_metrics: Dict[str, float] = {}
-
-    for params in rf_grid:
-        rf_clf = RandomForestClassifier(random_state=seed, n_jobs=-1, **params)
-        rf_clf.fit(X_train, y_train)
-        metrics = classification_metrics(y_val, rf_clf.predict_proba(X_val)[:, 1], threshold=0.5)
-        if metrics["f1"] > best_rf_val_f1:
-            best_rf_val_f1 = metrics["f1"]
-            best_rf_params = params
-            best_rf_val_metrics = metrics
-
-    rf_test_clf = RandomForestClassifier(random_state=seed, n_jobs=-1, **best_rf_params)
-    rf_test_clf.fit(X[train_val_idx], y[train_val_idx])
+    rf_search.fit(X_train, y_train, groups=groups_train)
+    best_rf_params = rf_search.best_params_
+    best_rf_val_metrics = {"f1": float(rf_search.best_score_)}
     rf_test_metrics = classification_metrics(
-        y_test, rf_test_clf.predict_proba(X_test)[:, 1], threshold=0.5
+        y_test, rf_search.predict_proba(X_test)[:, 1], threshold=0.5
     )
 
-    # 3) Prosty próg na delta_bbt (kalibrowany na val)
-    delta_grid = np.round(np.arange(0.05, 0.45, 0.02), 2)
+    # 3) Prosty próg na delta_bbt (kalibrowany na X_train, testowany na X_test)
     best_delta_thr = 0.20
     best_delta_val_f1 = -1.0
-    for d_thr in delta_grid:
-        m = classification_metrics(y_val, (X_val[:, 1] >= d_thr).astype(float), threshold=0.5)
+    for d_thr in np.round(np.arange(0.05, 0.45, 0.02), 2):
+        m = classification_metrics(y_train, (X_train[:, 1] >= d_thr).astype(float), threshold=0.5)
         if m["f1"] > best_delta_val_f1:
             best_delta_val_f1 = m["f1"]
             best_delta_thr = float(d_thr)
@@ -492,8 +437,8 @@ def train_bbt_ovulation_detector(csv_path: Path, seed: int = 42) -> Dict[str, An
         "unique_persons_used": int(len(np.unique(groups))),
         "split_samples": {
             "train": int(len(train_idx)),
-            "val": int(len(val_idx)),
             "test": int(len(test_idx)),
+            "cv_folds": 5,
         },
         "models_evaluation": {
             "logistic_regression": {
@@ -566,9 +511,9 @@ def print_summary(payload: Dict[str, Any], output_path: Path) -> None:
 
     print("\n================ RAPORT TRENINGU OFFLINE (scikit-learn) ================\n")
     print("[1] Globalne modele długości cyklu (FedCycleData)")
-    print(f"    Próbki (train/val/test): {cycle['split_samples']} "
+    print(f"    Próbki (train/test/CV):  {cycle['split_samples']} "
           f"(kobiet: {cycle['unique_clients_used']})")
-    print(f"    Najlepszy wg Val MAE:    {cycle['best_model_by_val_mae']}")
+    print(f"    Najlepszy wg CV MAE:     {cycle['best_model_by_val_mae']}")
     print(f"    Baseline (śr. 3 cykli):  Test MAE={cycle['baseline_test_metrics']['mae']:.3f}, "
           f"RMSE={cycle['baseline_test_metrics']['rmse']:.3f}, "
           f"R2={cycle['baseline_test_metrics']['r2']:.3f}")
@@ -576,7 +521,7 @@ def print_summary(payload: Dict[str, Any], output_path: Path) -> None:
         vm = info["validation_metrics"]
         tm = info["test_metrics"]
         print(
-            f"    - {name:18s} | Val MAE={vm['mae']:.3f} | "
+            f"    - {name:18s} | CV MAE={vm['mae']:.3f} | "
             f"Test MAE={tm['mae']:.3f}, RMSE={tm['rmse']:.3f}, R2={tm['r2']:.3f} | "
             f"params={info['best_params']}"
         )
@@ -585,7 +530,7 @@ def print_summary(payload: Dict[str, Any], output_path: Path) -> None:
           f"{priors['std_luteal_phase']:.2f} dni\n")
 
     print("[2] Detektor fazy poowulacyjnej BBT (temperature_ovulation_dataset)")
-    print(f"    Próbki (train/val/test): {bbt['split_samples']} "
+    print(f"    Próbki (train/test/CV):  {bbt['split_samples']} "
           f"(osób: {bbt['unique_persons_used']})")
     for name, info in bbt["models_evaluation"].items():
         tm = info["test_metrics"]

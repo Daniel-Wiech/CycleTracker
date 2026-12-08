@@ -258,6 +258,8 @@ fun CycleTrackerScreen(
 
     var importMessage by remember { mutableStateOf("") }
     var importing by remember { mutableStateOf(false) }
+    var clearingTemperatures by remember { mutableStateOf(false) }
+    var showClearTemperaturesDialog by remember { mutableStateOf(false) }
 
     // Sekcja predykcji domyślnie zwinięta do rozwinięcia.
     var predictionExpanded by rememberSaveable { mutableStateOf(false) }
@@ -296,9 +298,9 @@ fun CycleTrackerScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text("Dane demonstracyjne", style = MaterialTheme.typography.titleMedium)
-                Text("Importuje fikcyjne miesiączki i temperatury BBT do testowania modeli.")
+                Text("Importuje 13 okresów miesiączek z pliku kalendarz.xlsx (12.2025–11.2026) do testowania modeli.")
                 Button(
-                    enabled = dataLoaded && !importing,
+                    enabled = dataLoaded && !importing && !clearingTemperatures,
                     modifier = Modifier.fillMaxWidth(),
                     onClick = {
                         scope.launch {
@@ -308,8 +310,7 @@ fun CycleTrackerScreen(
                                 val result = TestDataImporter.import(context)
                                 onPeriodsChanged(periodDao.getAll())
                                 onTemperaturesChanged(temperatureDao.getAll())
-                                importMessage = "Dodano ${result.periodsAdded} miesiączek i " +
-                                        "${result.temperaturesAdded} pomiarów BBT."
+                                importMessage = "Zaimportowano ${result.periodsAdded} miesiączek z kalendarz.xlsx."
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: Exception) {
@@ -325,6 +326,23 @@ fun CycleTrackerScreen(
                         Spacer(Modifier.width(8.dp))
                     }
                     Text(if (importing) "Importowanie..." else "Importuj dane testowe")
+                }
+                OutlinedButton(
+                    enabled = dataLoaded && !importing && !clearingTemperatures && temperatures.isNotEmpty(),
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error
+                    ),
+                    onClick = { showClearTemperaturesDialog = true }
+                ) {
+                    if (clearingTemperatures) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text(
+                        if (clearingTemperatures) "Czyszczenie temperatur..."
+                        else "Wyczyść dane temperatury (${temperatures.size})"
+                    )
                 }
                 if (importMessage.isNotEmpty()) Text(importMessage)
             }
@@ -593,7 +611,24 @@ fun CycleTrackerScreen(
         }
 
         Spacer(Modifier.height(20.dp))
-        Text("Historia BBT (${temperatures.size})", style = MaterialTheme.typography.titleMedium)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Historia BBT (${temperatures.size})", style = MaterialTheme.typography.titleMedium)
+            if (temperatures.isNotEmpty()) {
+                TextButton(
+                    enabled = !clearingTemperatures,
+                    onClick = { showClearTemperaturesDialog = true },
+                    colors = ButtonDefaults.textButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error
+                    )
+                ) {
+                    Text("Wyczyść wszystkie")
+                }
+            }
+        }
         Spacer(Modifier.height(8.dp))
         if (temperatures.isEmpty()) Text("Brak zapisanych pomiarów.")
         val sortedTemperatures = temperatures.sortedByDescending { it.measuredAt }
@@ -655,6 +690,56 @@ fun CycleTrackerScreen(
             Text("Health Connect jest niedostępny.")
         }
         Spacer(Modifier.height(24.dp))
+    }
+
+    if (showClearTemperaturesDialog) {
+        AlertDialog(
+            onDismissRequest = { if (!clearingTemperatures) showClearTemperaturesDialog = false },
+            title = { Text("Wyczyścić dane temperatury?") },
+            text = {
+                Text(
+                    "Usunie to wszystkie ${temperatures.size} zapisanych pomiarów temperatury BBT " +
+                            "(ręczne, testowe oraz zsynchronizowane z Health Connect). " +
+                            "Zapisane miesiączki pozostaną bez zmian."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !clearingTemperatures,
+                    colors = ButtonDefaults.textButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error
+                    ),
+                    onClick = {
+                        scope.launch {
+                            clearingTemperatures = true
+                            try {
+                                val deletedCount = temperatureDao.deleteAll()
+                                onTemperaturesChanged(temperatureDao.getAll())
+                                temperatureMessage = "Usunięto $deletedCount pomiarów temperatury BBT."
+                                importMessage = "Wyczyszczono $deletedCount pomiarów temperatury BBT."
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                temperatureMessage = "Błąd czyszczenia temperatur: ${e.localizedMessage}"
+                            } finally {
+                                clearingTemperatures = false
+                                showClearTemperaturesDialog = false
+                            }
+                        }
+                    }
+                ) {
+                    Text("Wyczyść")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !clearingTemperatures,
+                    onClick = { showClearTemperaturesDialog = false }
+                ) {
+                    Text("Anuluj")
+                }
+            }
+        )
     }
 }
 
@@ -753,7 +838,7 @@ private fun CollapsiblePredictionCard(
                             }
                             prediction.bestModelName?.let {
                                 Text(
-                                    "Najlepszy model (MAE): $it",
+                                    "Model: $it • ${prediction.adaptationMode.label}",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )

@@ -17,6 +17,9 @@ interface PeriodDao {
 
     @Delete
     suspend fun delete(entry: PeriodEntry)
+
+    @Query("DELETE FROM period_entries WHERE notes = :notes")
+    suspend fun deleteByNotes(notes: String): Int
     @Query(
         "SELECT * FROM period_entries ORDER BY startDate DESC"
     )

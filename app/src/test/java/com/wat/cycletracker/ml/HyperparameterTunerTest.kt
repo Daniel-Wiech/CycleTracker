@@ -108,23 +108,25 @@ class HyperparameterTunerTest {
         assertTrue(tuning.forest.wasCalibrated)
         assertTrue(tuning.boosting.wasCalibrated)
 
-        // Pełny 3-częściowy podział train / val / test (dla 11 próbek: 7 / 2 / 2)
+        // 2-częściowy podział chronologiczny train / test (80% / 20%) + CV na train (dla 11 próbek: 8 / 3)
         assertTrue(result.hasTestSplit)
         assertEquals(
             result.trainingCycles,
-            result.trainSplitCycles + result.validationCycles + result.testCycles
+            result.trainSplitCycles + result.testCycles
         )
-        assertEquals(7, result.trainSplitCycles)
-        assertEquals(2, result.validationCycles)
-        assertEquals(2, result.testCycles)
+        assertEquals(8, result.trainSplitCycles)
+        assertEquals(3, result.testCycles)
+        assertEquals(5, tuning.linear.cvFolds)
 
-        assertEquals(3, result.validationMetrics.size)
-        assertEquals(3, result.testMetrics.size)
-        assertEquals(result.validationCycles, result.validationPoints.size)
+        assertEquals(3, result.metrics.size)
         assertEquals(result.testCycles, result.testPoints.size)
 
-        // Najlepszy model musi być wybrany na podstawie zbioru WALIDACYJNEGO (nie TEST)
-        val bestOnValidation = result.validationMetrics.minByOrNull { it.mae }?.modelName
-        assertEquals(bestOnValidation, result.bestModelName)
+        // Najlepszy model musi być wybrany na podstawie CV na zbiorze train (bez podglądania TEST)
+        val bestByCv = listOfNotNull(
+            tuning.linear.bestCvMae?.let { ModelTrainer.LINEAR to it },
+            tuning.forest.bestCvMae?.let { ModelTrainer.FOREST to it },
+            tuning.boosting.bestCvMae?.let { ModelTrainer.BOOSTING to it }
+        ).minByOrNull { it.second }?.first
+        assertEquals(bestByCv, result.bestModelName)
     }
 }
