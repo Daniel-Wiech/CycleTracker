@@ -111,7 +111,7 @@ cycletracker/
 - **`TemperatureEntry.kt` & `TemperatureDao.kt`** — reprezentują tabelę `temperature_entries` z dokładnym znacznikiem czasu pomiaru (`measuredAt`), wartością w stopniach Celsjusza (`temperatureCelsius`) oraz źródłem pochodzenia (`"MANUAL"`, `"HEALTH_CONNECT"` lub `"TEST"`).
 - **`CycleDatabase.kt` & `DatabaseProvider.kt`** — konfigurują bazę SQLite `cycle_tracker_database` w wersji `2` wraz z bezstratną migracją `MIGRATION_1_2` (dodającą tabelę pomiarów temperatury).
 - **`HealthConnectSyncManager.kt`** — odpowiada za weryfikację dostępności usług Health Connect, obsługę uprawnień (`READ_BASAL_BODY_TEMPERATURE`, `READ_BODY_TEMPERATURE`) oraz stronicowane (`pageToken`) pobieranie pomiarów z ostatnich 30 dni z automatyczną deduplikacją po znaczniku czasu `measuredAt`.
-- **`TestDataImporter.kt`** — narzędzie pozwalające jednym kliknięciem załadować zestaw 13 realistycznych okresów (obejmujących 12 pełnych cykli), co umożliwia natychmiastowe przetestowanie pełnego trybu `FINE_TUNED` i walidacji holdout bez nadpisywania ręcznych wpisów użytkowniczki.
+- **`DataImporter.kt`** — narzędzie pozwalające jednym kliknięciem załadować zestaw 13 realistycznych okresów (obejmujących 12 pełnych cykli), co umożliwia natychmiastowe przetestowanie pełnego trybu `FINE_TUNED` i walidacji holdout bez nadpisywania ręcznych wpisów użytkowniczki.
 
 #### Warstwa uczenia maszynowego (`com.wat.cycletracker.ml`)
 - **`CycleFeatureExtractor.kt`** — przekształca surowe encje z bazy Room w zwalidowane obiekty domenowe oraz 8-elementowe wektory cech `DoubleArray(8)`, dbając o pełną zgodność skalowania pomiędzy Pythonem a Kotlinem.

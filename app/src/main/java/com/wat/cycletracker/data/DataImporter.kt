@@ -10,13 +10,7 @@ data class ImportResult(
     val temperaturesAdded: Int = 0
 )
 
-data class Data(
-    val note: String,
-    val periods: List<Pair<String, String>>
-)
-
 object TestDataImporter {
-
 
     const val TEST_NOTE = "DANE TESTOWE"
 
