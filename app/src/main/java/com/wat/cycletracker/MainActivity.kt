@@ -399,8 +399,8 @@ fun CycleTrackerScreen(
                 modifier = Modifier.padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Text("Kopia zapasowa (JSON)", style = MaterialTheme.typography.titleMedium)
-                Text("Eksportuj lub zaimportuj wszystkie zapisane miesiączki i pomiary BBT do pliku JSON.")
+                Text("Dane miesiączek", style = MaterialTheme.typography.titleMedium)
+                Text("Eksportuj lub zaimportuj wszystkie zapisane miesiączki.")
                 Button(
                     enabled = dataLoaded && !backupBusy && !importing && !clearingTemperatures,
                     modifier = Modifier.fillMaxWidth(),
@@ -410,14 +410,14 @@ fun CycleTrackerScreen(
                         CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                         Spacer(Modifier.width(8.dp))
                     }
-                    Text(if (backupBusy) "Przetwarzanie..." else "Eksportuj dane do JSON")
+                    Text(if (backupBusy) "Eksportowanie..." else "Eksportuj dane")
                 }
                 OutlinedButton(
                     enabled = dataLoaded && !backupBusy && !importing && !clearingTemperatures,
                     modifier = Modifier.fillMaxWidth(),
                     onClick = { importLauncher.launch(arrayOf("application/json")) }
                 ) {
-                    Text("Importuj dane z JSON")
+                    Text("Importuj dane")
                 }
                 if (backupMessage.isNotEmpty()) {
                     Text(backupMessage)
