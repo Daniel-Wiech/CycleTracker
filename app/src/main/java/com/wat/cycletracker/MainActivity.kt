@@ -55,6 +55,8 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
+import androidx.activity.result.contract.ActivityResultContracts
+import com.wat.cycletracker.data.JsonSaveManager
 
 private val polish = Locale.forLanguageTag("pl-PL")
 private val dateFormat = DateTimeFormatter.ofPattern("dd.MM.yyyy")
@@ -281,6 +283,49 @@ fun CycleTrackerScreen(
     }
     var temperatureMessage by remember { mutableStateOf("") }
 
+    var backupMessage by remember { mutableStateOf("") }
+    var backupBusy by remember { mutableStateOf(false) }
+
+    val exportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                backupBusy = true
+                backupMessage = ""
+                JsonSaveManager.exportToJson(context, uri)
+                    .onSuccess {
+                        backupMessage = "Wyeksportowano kopię zapasową do JSON."
+                    }
+                    .onFailure { e ->
+                        backupMessage = "Błąd eksportu: ${e.localizedMessage}"
+                    }
+                backupBusy = false
+            }
+        }
+    }
+
+    val importLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                backupBusy = true
+                backupMessage = ""
+                JsonSaveManager.importFromJson(context, uri)
+                    .onSuccess { result ->
+                        onPeriodsChanged(periodDao.getAll())
+                        onTemperaturesChanged(temperatureDao.getAll())
+                        backupMessage = "Zaimportowano ${result.periodsAdded} miesiączek i ${result.temperaturesAdded} pomiarów BBT."
+                    }
+                    .onFailure { e ->
+                        backupMessage = "Błąd importu: ${e.localizedMessage}"
+                    }
+                backupBusy = false
+            }
+        }
+    }
+
     Column(
         modifier = modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
         horizontalAlignment = Alignment.CenterHorizontally
@@ -345,6 +390,38 @@ fun CycleTrackerScreen(
                     )
                 }
                 if (importMessage.isNotEmpty()) Text(importMessage)
+            }
+        }
+
+        Spacer(Modifier.height(16.dp))
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text("Dane miesiączek", style = MaterialTheme.typography.titleMedium)
+                Text("Eksportuj lub zaimportuj wszystkie zapisane miesiączki.")
+                Button(
+                    enabled = dataLoaded && !backupBusy && !importing && !clearingTemperatures,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { exportLauncher.launch("cycletracker_backup.json") }
+                ) {
+                    if (backupBusy) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text(if (backupBusy) "Eksportowanie..." else "Eksportuj dane")
+                }
+                OutlinedButton(
+                    enabled = dataLoaded && !backupBusy && !importing && !clearingTemperatures,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { importLauncher.launch(arrayOf("application/json")) }
+                ) {
+                    Text("Importuj dane")
+                }
+                if (backupMessage.isNotEmpty()) {
+                    Text(backupMessage)
+                }
             }
         }
 
