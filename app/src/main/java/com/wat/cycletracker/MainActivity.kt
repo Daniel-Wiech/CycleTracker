@@ -54,7 +54,6 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.roundToInt
-import kotlin.math.roundToLong
 import androidx.activity.result.contract.ActivityResultContracts
 import com.wat.cycletracker.data.JsonSaveManager
 
@@ -439,7 +438,7 @@ fun CycleTrackerScreen(
         val predictedPeriodRanges = remember(prediction) {
             buildPredictedPeriodRanges(prediction)
         }
-        val firstPredictedRange = predictedPeriodRanges.firstOrNull()
+        val futureForecasts = prediction?.futureForecasts.orEmpty()
 
         Text("Kalendarz menstruacyjny", style = MaterialTheme.typography.titleLarge)
         Spacer(Modifier.height(12.dp))
@@ -473,26 +472,39 @@ fun CycleTrackerScreen(
                         periodMessage = ""
                     }
                 )
-                if (firstPredictedRange != null) {
-                    val predictedMonth = YearMonth.from(firstPredictedRange.start)
+                if (futureForecasts.isNotEmpty()) {
                     Spacer(Modifier.height(8.dp))
                     HorizontalDivider()
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 6.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            "Prognoza: ${firstPredictedRange.start.format(dateFormat)} – ${firstPredictedRange.endInclusive.format(dateFormat)}",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.weight(1f)
-                        )
-                        if (month != predictedMonth) {
-                            TextButton(onClick = { month = predictedMonth }) {
-                                Text("Pokaż")
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "Prognoza wielomiesięczna (łańcuchowa):",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    futureForecasts.forEach { forecast ->
+                        val forecastMonth = YearMonth.from(forecast.predictedStartDate)
+                        val isDisplayed = month == forecastMonth
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "#${forecast.stepIndex}  ${forecast.predictedStartDate.format(dateFormat)} – ${forecast.predictedEndDate.format(dateFormat)} (~${forecast.predictedCycleLength.roundToInt()} d)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isDisplayed) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontWeight = if (isDisplayed) FontWeight.SemiBold else FontWeight.Normal,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = { month = forecastMonth },
+                                enabled = !isDisplayed,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text(if (isDisplayed) "Widok" else "Pokaż")
                             }
                         }
                     }
@@ -920,6 +932,16 @@ private fun CollapsiblePredictionCard(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
+                            if (prediction.futureForecasts.size > 1) {
+                                val nextDates = prediction.futureForecasts
+                                    .drop(1)
+                                    .joinToString(", ") { it.predictedStartDate.format(dateFormat) }
+                                Text(
+                                    "Kolejne prognozy: $nextDates",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
                     }
 
@@ -948,22 +970,16 @@ private fun CollapsiblePredictionCard(
 }
 
 private fun buildPredictedPeriodRanges(
-    prediction: CyclePredictionResult?,
-    currentMonth: YearMonth = YearMonth.now()
+    prediction: CyclePredictionResult?
 ): List<ClosedRange<LocalDate>> {
-    val start = prediction?.predictedPeriodDate ?: return emptyList()
+    if (prediction == null) return emptyList()
+    if (prediction.futureForecasts.isNotEmpty()) {
+        return prediction.futureForecasts.map { it.predictedStartDate..it.predictedEndDate }
+    }
+    val start = prediction.predictedPeriodDate ?: return emptyList()
     val durationDays = (prediction.cycleStatistics.averagePeriodDuration?.roundToInt() ?: 5)
         .coerceIn(1, 10)
-    val ranges = mutableListOf(start..start.plusDays((durationDays - 1).toLong()))
-
-    // Jeżeli najbliższa prognozowana miesiączka przypada jeszcze w bieżącym miesiącu,
-    // dopisujemy też kolejną na następny miesiąc w oparciu o przewidywaną długość cyklu.
-    val cycleLength = prediction.predictedCycleLength?.roundToLong()?.coerceIn(15L, 60L)
-    if (cycleLength != null && YearMonth.from(start) == currentMonth) {
-        val nextStart = start.plusDays(cycleLength)
-        ranges.add(nextStart..nextStart.plusDays((durationDays - 1).toLong()))
-    }
-    return ranges
+    return listOf(start..start.plusDays((durationDays - 1).toLong()))
 }
 
 @Composable

@@ -61,6 +61,14 @@ data class CurrentFeaturesSummary(
     val temperatureDelta: Double?
 )
 
+data class FutureCycleForecast(
+    val stepIndex: Int,
+    val cycleStart: LocalDate,
+    val predictedStartDate: LocalDate,
+    val predictedEndDate: LocalDate,
+    val predictedCycleLength: Double
+)
+
 data class CyclePredictionResult(
     val predictedCycleLength: Double?,
     val predictedPeriodDate: LocalDate?,
@@ -83,7 +91,8 @@ data class CyclePredictionResult(
     val adaptationMode: ModelAdaptationMode = ModelAdaptationMode.LOCAL_ONLY,
     val personalizationWeight: Double = 0.0,
     val globalDatasetSamples: Int = 0,
-    val bbtOvulationAssessment: BbtOvulationAssessment? = null
+    val bbtOvulationAssessment: BbtOvulationAssessment? = null,
+    val futureForecasts: List<FutureCycleForecast> = emptyList()
 )
 
 class CyclePredictionRepository(context: Context) {
@@ -254,6 +263,25 @@ class CyclePredictionRepository(context: Context) {
                     it.modelName == trained.bestModelName
                 } ?: outputs.first()
 
+                val periodDurationDays = resolvePeriodDurationDays(statistics, bundle)
+                val chosenPredictor: (DoubleArray) -> Double = when (chosen.modelName) {
+                    ModelTrainer.FOREST -> { f -> forest.predict(f) }
+                    ModelTrainer.BOOSTING -> { f -> boosting.predict(f) }
+                    else -> { f -> linear.predict(f) }
+                }
+                val futureForecasts = buildChainedForecasts(
+                    latestStart = latestStart,
+                    initialPreviousLengths = doubleArrayOf(
+                        features[0] * 30.0,
+                        features[1] * 30.0,
+                        features[2] * 30.0
+                    ),
+                    firstPredictedLength = chosen.predictedCycleLength,
+                    periodDurationDays = periodDurationDays,
+                    today = today,
+                    predictNextLength = chosenPredictor
+                )
+
                 val message = when {
                     trained.adaptationMode == ModelAdaptationMode.GLOBAL_PRETRAINED ->
                         "Użyto gotowego modelu globalnego (${bundle?.samplesTotal ?: 0} cykli). Fine-tuning ruszy po dodaniu kolejnych miesiączek."
@@ -290,7 +318,8 @@ class CyclePredictionRepository(context: Context) {
                     adaptationMode = trained.adaptationMode,
                     personalizationWeight = trained.personalizationWeight,
                     globalDatasetSamples = bundle?.samplesTotal ?: 0,
-                    bbtOvulationAssessment = bbtAssessment
+                    bbtOvulationAssessment = bbtAssessment,
+                    futureForecasts = futureForecasts
                 )
             } catch (e: CancellationException) {
                 // Anulowanie przez Compose jest prawidłowe; nie ukrywamy go jako błędu ML.
@@ -353,6 +382,16 @@ class CyclePredictionRepository(context: Context) {
             "Prognoza populacyjna skorygowana o $completedCount ukończone cykle. Pełne 3 modele ML ruszą od 4. zapisanej miesiączki."
         }
 
+        val periodDurationDays = resolvePeriodDurationDays(statistics, bundle)
+        val futureForecasts = buildChainedForecasts(
+            latestStart = latestStart,
+            initialPreviousLengths = doubleArrayOf(estimatedLength, estimatedLength, estimatedLength),
+            firstPredictedLength = estimatedLength,
+            periodDurationDays = periodDurationDays,
+            today = today,
+            predictNextLength = { estimatedLength }
+        )
+
         return CyclePredictionResult(
             predictedCycleLength = estimatedLength,
             predictedPeriodDate = predictedDate,
@@ -370,8 +409,97 @@ class CyclePredictionRepository(context: Context) {
             adaptationMode = ModelAdaptationMode.POPULATION_PRIOR,
             personalizationWeight = personalizationWeight,
             globalDatasetSamples = bundle.samplesTotal,
-            bbtOvulationAssessment = bbtAssessment
+            bbtOvulationAssessment = bbtAssessment,
+            futureForecasts = futureForecasts
         )
+    }
+
+    private fun resolvePeriodDurationDays(
+        statistics: CycleStatistics,
+        bundle: GlobalModelsBundle?
+    ): Int {
+        val raw = statistics.averagePeriodDuration?.roundToInt()
+            ?: bundle?.populationPriors?.meanMensesLength?.roundToInt()
+            ?: 5
+        return raw.coerceIn(1, 10)
+    }
+
+    companion object {
+        /**
+         * Buduje wielomiesięczną prognozę łańcuchową (autoregresyjną) bez dodawania
+         * fikcyjnych miesiączek do bazy: każdy kolejny krok przesuwa okno [t-3, t-2, t-1]
+         * o poprzednio przewidzianą długość i wywołuje wybrany model ML.
+         *
+         * Gwarantuje co najmniej [futureCyclesTarget] prognoz przypadających od [today] wzwyż
+         * (z limitem bezpieczeństwa [maxTotalSteps]).
+         */
+        fun buildChainedForecasts(
+            latestStart: LocalDate,
+            initialPreviousLengths: DoubleArray,
+            firstPredictedLength: Double,
+            periodDurationDays: Int,
+            today: LocalDate,
+            predictNextLength: (DoubleArray) -> Double,
+            futureCyclesTarget: Int = 3,
+            maxTotalSteps: Int = 6
+        ): List<FutureCycleForecast> {
+            require(initialPreviousLengths.size == 3) {
+                "Wymagane są dokładnie 3 poprzednie długości cykli."
+            }
+            val safeDuration = periodDurationDays.coerceIn(1, 10)
+            val forecasts = mutableListOf<FutureCycleForecast>()
+
+            var window0 = initialPreviousLengths[0].coerceIn(15.0, 60.0)
+            var window1 = initialPreviousLengths[1].coerceIn(15.0, 60.0)
+            var window2 = initialPreviousLengths[2].coerceIn(15.0, 60.0)
+
+            var currentCycleStart = latestStart
+            var futureCount = 0
+            var step = 1
+
+            while (step <= maxTotalSteps && (step == 1 || futureCount < futureCyclesTarget)) {
+                val predictedLength = if (step == 1) {
+                    firstPredictedLength.coerceIn(15.0, 60.0)
+                } else {
+                    val shiftedFeatures = doubleArrayOf(
+                        window0 / 30.0,
+                        window1 / 30.0,
+                        window2 / 30.0,
+                        14.0 / 30.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0
+                    )
+                    predictNextLength(shiftedFeatures).coerceIn(15.0, 60.0)
+                }
+
+                val predictedStart = currentCycleStart.plusDays(predictedLength.roundToLong())
+                val predictedEnd = predictedStart.plusDays((safeDuration - 1).toLong())
+
+                forecasts.add(
+                    FutureCycleForecast(
+                        stepIndex = step,
+                        cycleStart = currentCycleStart,
+                        predictedStartDate = predictedStart,
+                        predictedEndDate = predictedEnd,
+                        predictedCycleLength = predictedLength
+                    )
+                )
+
+                if (!predictedStart.isBefore(today)) {
+                    futureCount++
+                }
+
+                window0 = window1
+                window1 = window2
+                window2 = predictedLength
+                currentCycleStart = predictedStart
+                step++
+            }
+
+            return forecasts
+        }
     }
 
     private fun computeBbtOvulationAssessment(

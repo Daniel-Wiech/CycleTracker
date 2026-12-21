@@ -110,4 +110,57 @@ class GlobalModelsFineTuningTest {
         assertTrue("RF fine-tuned=$fineTunedForest", fineTunedForest in 33.0..37.5)
         assertTrue("GB fine-tuned=$fineTunedBoosting", fineTunedBoosting in 33.0..37.5)
     }
+
+    @Test
+    fun chainedForecasts_predictsThreeFutureCyclesWithoutMutatingHistory() {
+        val bundle = loadRealAssetBundle()
+        val latestStart = LocalDate.of(2026, 12, 8)
+        val today = LocalDate.of(2026, 12, 21)
+
+        val forecasts = CyclePredictionRepository.buildChainedForecasts(
+            latestStart = latestStart,
+            initialPreviousLengths = doubleArrayOf(25.0, 28.0, 25.0),
+            firstPredictedLength = 27.0,
+            periodDurationDays = 6,
+            today = today,
+            predictNextLength = { features -> bundle.linearModel.predict(features) }
+        )
+
+        assertEquals(3, forecasts.size)
+        assertEquals(1, forecasts[0].stepIndex)
+        assertEquals(2, forecasts[1].stepIndex)
+        assertEquals(3, forecasts[2].stepIndex)
+
+        // Krok 1: 08.12 + 27 dni = 04.01.2027 (styczeń)
+        assertEquals(LocalDate.of(2027, 1, 4), forecasts[0].predictedStartDate)
+        assertEquals(LocalDate.of(2027, 1, 9), forecasts[0].predictedEndDate)
+
+        // Kolejne kroki ściśle rosnące w czasie (np. luty, marzec) i w realnym zakresie długości cyklu
+        for (i in 1 until forecasts.size) {
+            assertEquals(forecasts[i - 1].predictedStartDate, forecasts[i].cycleStart)
+            assertTrue(forecasts[i].predictedStartDate.isAfter(forecasts[i - 1].predictedStartDate))
+            assertTrue(forecasts[i].predictedCycleLength in 15.0..60.0)
+        }
+    }
+
+    @Test
+    fun chainedForecasts_stillProducesThreeFutureMonthsWhenFirstIsOverdue() {
+        val bundle = loadRealAssetBundle()
+        val latestStart = LocalDate.of(2026, 11, 11)
+        val today = LocalDate.of(2026, 12, 21)
+
+        val forecasts = CyclePredictionRepository.buildChainedForecasts(
+            latestStart = latestStart,
+            initialPreviousLengths = doubleArrayOf(25.0, 28.0, 25.0),
+            firstPredictedLength = 27.0,
+            periodDurationDays = 6,
+            today = today,
+            predictNextLength = { features -> bundle.linearModel.predict(features) }
+        )
+
+        // 1 zaległy (08.12) + 3 przyszłe od today (styczeń, koniec stycznia/luty, marzec)
+        assertEquals(4, forecasts.size)
+        assertTrue(forecasts[0].predictedStartDate.isBefore(today))
+        assertEquals(3, forecasts.count { !it.predictedStartDate.isBefore(today) })
+    }
 }

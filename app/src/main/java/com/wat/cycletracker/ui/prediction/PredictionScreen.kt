@@ -71,6 +71,7 @@ import com.wat.cycletracker.ml.CurrentFeaturesSummary
 import com.wat.cycletracker.ml.CyclePredictionResult
 import com.wat.cycletracker.ml.CycleStatistics
 import com.wat.cycletracker.ml.DailyBbtPoint
+import com.wat.cycletracker.ml.FutureCycleForecast
 import com.wat.cycletracker.ml.HistoricalCyclePoint
 import com.wat.cycletracker.ml.ModelAdaptationMode
 import com.wat.cycletracker.ml.ModelPrediction
@@ -187,6 +188,14 @@ fun PredictionScreen(
                 )
                 else -> {
                     PredictionHeroCard(prediction = prediction, today = today)
+
+                    if (prediction.futureForecasts.isNotEmpty()) {
+                        FutureForecastsCard(
+                            forecasts = prediction.futureForecasts,
+                            bestModelName = prediction.bestModelName,
+                            today = today
+                        )
+                    }
 
                     CycleStatisticsSection(
                         stats = prediction.cycleStatistics,
@@ -438,6 +447,95 @@ private fun PredictionHeroCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FutureForecastsCard(
+    forecasts: List<FutureCycleForecast>,
+    bestModelName: String?,
+    today: LocalDate
+) {
+    val monthHeaderFormat = remember { DateTimeFormatter.ofPattern("LLLL yyyy", polishLocale) }
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    "Prognoza wielomiesięczna (łańcuchowa)",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    "Każdy kolejny cykl zakładany na podstawie poprzedniej prognozy (${bestModelName ?: "wybrany model"}, przesuwane okno t-3..t-1 bez przyszłych BBT).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            HorizontalDivider()
+
+            forecasts.forEach { item ->
+                val daysUntil = ChronoUnit.DAYS.between(today, item.predictedStartDate).toInt()
+                val statusText = when {
+                    daysUntil > 1 -> "za $daysUntil d"
+                    daysUntil == 1 -> "jutro"
+                    daysUntil == 0 -> "dziś"
+                    else -> "${abs(daysUntil)} d temu"
+                }
+                val monthName = item.predictedStartDate
+                    .format(monthHeaderFormat)
+                    .replaceFirstChar { it.titlecase(polishLocale) }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Surface(
+                            color = if (item.stepIndex == 1) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.secondaryContainer,
+                            contentColor = if (item.stepIndex == 1) MaterialTheme.colorScheme.onPrimary
+                            else MaterialTheme.colorScheme.onSecondaryContainer,
+                            shape = RoundedCornerShape(999.dp)
+                        ) {
+                            Text(
+                                "#${item.stepIndex}",
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        Column {
+                            Text(
+                                "${item.predictedStartDate.format(fullDateFormat)} – ${item.predictedEndDate.format(fullDateFormat)}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = if (item.stepIndex == 1) FontWeight.SemiBold else FontWeight.Medium
+                            )
+                            Text(
+                                "$monthName • $statusText",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Text(
+                        "${fmt1(item.predictedCycleLength)} d",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
             }
         }
     }
@@ -1969,6 +2067,29 @@ private fun PredictionScreenPreview() {
             isPostOvulation = true,
             threshold = 0.4,
             estimatedLutealPhaseDays = 13.14
+        ),
+        futureForecasts = listOf(
+            FutureCycleForecast(
+                stepIndex = 1,
+                cycleStart = LocalDate.of(2026, 11, 10),
+                predictedStartDate = LocalDate.of(2026, 12, 9),
+                predictedEndDate = LocalDate.of(2026, 12, 13),
+                predictedCycleLength = 29.4
+            ),
+            FutureCycleForecast(
+                stepIndex = 2,
+                cycleStart = LocalDate.of(2026, 12, 9),
+                predictedStartDate = LocalDate.of(2027, 1, 7),
+                predictedEndDate = LocalDate.of(2027, 1, 11),
+                predictedCycleLength = 29.1
+            ),
+            FutureCycleForecast(
+                stepIndex = 3,
+                cycleStart = LocalDate.of(2027, 1, 7),
+                predictedStartDate = LocalDate.of(2027, 2, 5),
+                predictedEndDate = LocalDate.of(2027, 2, 9),
+                predictedCycleLength = 29.2
+            )
         )
     )
 
